@@ -19,11 +19,20 @@ const loading = ref(false)
 
 interface TreeNode { name: string; path: string; children?: any[]; noPerm?: boolean }
 const treeData = ref<TreeNode[]>([{ name: '/', path: '/', children: undefined }])
+// 目录树受控状态:右侧浏览时联动展开+选中(path 即 key),沿途目录经 load-children 懒加载
+const expandedKeys = ref<string[]>(['/'])
+const selectedKeys = ref<string[]>(['/'])
 
 const pending = new Map<string, (ack: any) => void>()
+// ack 缓存:Agent 处理快时,WSS 转推的回执会早于 REST 响应到达浏览器,
+// 此时 request_id 的 pending 还未注册,回执若直接丢弃则必 15s 超时。
+// 早到的回执先入缓存池(上限 50 条 FIFO),waitFor 注册时先认领。
+const ackCache = new Map<string, any>()
 let off: (() => void) | null = null
 
 function waitFor(requestID: string): Promise<any> {
+  const cached = ackCache.get(requestID)
+  if (cached) { ackCache.delete(requestID); return Promise.resolve(cached) }
   return new Promise((resolve) => {
     pending.set(requestID, resolve)
     setTimeout(() => {
@@ -43,20 +52,60 @@ async function fileOp(op: string, body: Record<string, unknown>): Promise<any> {
 
 off = onEvent((ev) => {
   if (ev.topic !== 'file.op' || ev.node_id !== props.nodeID) return
-  const cb = pending.get(ev.payload?.request_id)
-  if (cb) { pending.delete(ev.payload?.request_id); cb(ev.payload) }
+  const rid = ev.payload?.request_id
+  if (!rid) return
+  const cb = pending.get(rid)
+  if (cb) { pending.delete(rid); cb(ev.payload); return }
+  ackCache.set(rid, ev.payload)
+  if (ackCache.size > 50) { ackCache.delete(ackCache.keys().next().value as string) }
 })
 
 const join = (dir: string, name: string) => (dir === '/' ? '' : dir) + '/' + name
 
 async function loadDir(path: string) {
+  if (path === cwd.value && entries.value.length > 0) return // 同目录重复请求守卫
   loading.value = true
   try {
-    const ack = await fileOp('list', { path })
+    let ack = await fileOp('list', { path })
+    // 面板/Agent 重连窗口存在半死连接(TCP 未断但指令黑洞):超时自动重试一次
+    if (ack.error && String(ack.error).includes('响应超时')) {
+      await new Promise((r) => setTimeout(r, 1500))
+      ack = await fileOp('list', { path })
+    }
     if (ack.error) { message.error(ack.denied ? `权限不足:${ack.error}` : ack.error); return }
     cwd.value = path
     entries.value = ack.entries ?? []
+    syncTree(path)
   } finally { loading.value = false }
+}
+
+// syncTree 右侧浏览联动目录树:沿路径逐级确保 children 已加载(受控 expandedKeys
+// 对未懒加载的节点不会自动触发 load-children,必须主动逐级加载),再展开+选中。
+function findNode(nodes: TreeNode[], path: string): TreeNode | undefined {
+  for (const n of nodes) {
+    if (n.path === path) return n
+    if (n.children) {
+      const hit = findNode(n.children, path)
+      if (hit) return hit
+    }
+  }
+  return undefined
+}
+
+async function syncTree(path: string) {
+  const keys = ['/']
+  // 逐级加载必须从根开始:根的 children 未加载时,后续路径在树中不存在,findNode 全空
+  const root = treeData.value[0]
+  if (root && !root.children) await loadChildren(root)
+  let cur = ''
+  for (const p of path.split('/').filter(Boolean)) {
+    cur += '/' + p
+    keys.push(cur)
+    const node = findNode(treeData.value, cur)
+    if (node && !node.children) await loadChildren(node)
+  }
+  expandedKeys.value = Array.from(new Set([...expandedKeys.value, ...keys]))
+  selectedKeys.value = [path]
 }
 
 function renderTreeIcon(o: any) {
@@ -237,15 +286,15 @@ onBeforeUnmount(() => off?.())
         <div class="fm-tree-title">目录</div>
         <n-tree block-line expand-on-click :data="treeData" :load-children="loadChildren"
           key-field="path" label-field="name" :render-icon="renderTreeIcon"
-          @update:selected-keys="(k: any) => k?.[0] && !String(k[0]).endsWith('/__lock__') && loadDir(k[0])" />
+          v-model:expanded-keys="expandedKeys" v-model:selected-keys="selectedKeys"
+          @update:selected-keys="(k: any) => { const p = k?.[0] as string | undefined; if (p && p !== cwd && !String(p).endsWith('/__lock__')) loadDir(p) }" />
       </div>
       <!-- 右:主区 -->
       <div style="flex:1; display:flex; flex-direction:column; min-width:0">
         <div style="display:flex; gap:8px; align-items:center; margin-bottom:10px; flex-wrap:wrap">
-NaN
           <div class="fm-crumbs">
             <template v-for="(c, i) in crumbs" :key="c.path">
-              <span v-if="i > 0" class="muted">/</span>
+              <span v-if="i > 1" class="muted">/</span>
               <span class="crumb" @click="loadDir(c.path)">{{ c.label }}</span>
             </template>
           </div>

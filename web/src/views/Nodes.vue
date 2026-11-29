@@ -87,17 +87,29 @@ function confirmToggle(row: Node, enable: boolean) {
 
 const columns: DataTableColumns<Node> = [
   {
+    // 备注名两态:未备注(name=hostname)时主机名即标题,避免两行重复随机串;
+    // 已备注时标题显示备注名+hover 铅笔改名,主机名 chip 退到第二行保持可复制
     title: '节点', key: 'name', minWidth: 180,
-    render: (row) => h('div', { style: 'cursor:pointer', onClick: () => router.push(`/nodes/${row.id}`) }, [
-      h('div', { style: 'font-weight:600' }, row.name),
-      h('div', { class: 'muted', style: 'font-size:12px; margin-top:3px' }, [
-        h('span', {
-          class: 'host-chip', title: '点击复制主机名',
-          onClick: (e: MouseEvent) => { e.stopPropagation(); copy(row.hostname) },
-        }, row.hostname),
-        ` · ${row.os_name} ${row.os_version} (${row.os_arch})`,
-      ]),
-    ]),
+    render: (row) => {
+      const named = row.name !== row.hostname
+      const chip = () => h('span', {
+        class: 'host-chip', title: '点击复制主机名',
+        onClick: (e: MouseEvent) => { e.stopPropagation(); copy(row.hostname) },
+      }, row.hostname)
+      return h('div', { style: 'cursor:pointer', onClick: () => router.push(`/nodes/${row.id}`) }, [
+        h('div', { class: 'node-title' }, [
+          named ? h('span', { class: 'node-name' }, row.name) : chip(),
+          h('span', {
+            class: 'rename-btn', title: '编辑备注名',
+            onClick: (e: MouseEvent) => { e.stopPropagation(); openRename(row) },
+          }, '✎'),
+        ]),
+        h('div', { class: 'muted', style: 'font-size:12px; margin-top:3px' }, [
+          ...(named ? [chip(), ' · '] : []),
+          `${row.os_name} ${row.os_version} (${row.os_arch})`,
+        ]),
+      ])
+    },
   },
   { title: '状态', key: 'status', width: 90, render: (row) => statusTag(row.status, row.enabled) },
   {
@@ -242,6 +254,32 @@ async function copy(text: string) {
   message.success('已复制')
 }
 
+// ---------- 备注名(注册时默认取 hostname,改名即备注;与节点详情页同源 PATCH /nodes/{id}) ----------
+const showRename = ref(false)
+const renameRow = ref<Node | null>(null)
+const renameValue = ref('')
+
+function openRename(row: Node) {
+  renameRow.value = row
+  renameValue.value = row.name
+  showRename.value = true
+}
+
+async function saveRename() {
+  const row = renameRow.value
+  const name = renameValue.value.trim()
+  if (!row || !name) {
+    message.error('备注不能为空')
+    return
+  }
+  try {
+    await api.patch(`/nodes/${row.id}`, { name })
+    message.success('备注已更新')
+    showRename.value = false
+    load()
+  } catch (e: any) { message.error(e.message) }
+}
+
 let off: (() => void) | null = null
 onMounted(() => {
   load()
@@ -366,6 +404,16 @@ function reloadSoon() {
           :row-key="(t: RegistrationToken) => t.id" :columns="tokenColumns" />
       </div>
     </n-modal>
+
+    <!-- 备注名编辑弹窗(注册时默认取 hostname,可读性差的容器主机名靠它起可读名) -->
+    <n-modal v-model:show="showRename" preset="dialog" title="编辑备注名"
+      positive-text="保存" negative-text="取消" @positive-click="saveRename">
+      <n-input v-model:value="renameValue" placeholder="如:阿里云-杭州/web-01" :maxlength="64"
+        @keyup.enter="saveRename" />
+      <div class="muted" style="font-size:12px; margin-top:8px">
+        主机名 {{ renameRow?.hostname }} 不变,备注名用于面板各处展示
+      </div>
+    </n-modal>
   </div>
 </template>
 
@@ -398,8 +446,9 @@ function reloadSoon() {
   50% { box-shadow: 0 0 11px rgba(99, 211, 166, 0.95); }
 }
 
-/* 主机名 chip:淡底等宽,hover 亮起并带复制暗示,点击复制到剪贴板 */
+/* 主机名 chip:淡底等宽,hover 亮起并在上方浮出复制气泡(不挤行内宽度) */
 .host-chip {
+  position: relative;
   font-family: "JetBrains Mono", Consolas, monospace;
   background: rgba(238, 241, 245, 0.06);
   border: 1px solid rgba(238, 241, 245, 0.1);
@@ -414,5 +463,52 @@ function reloadSoon() {
   color: #eef1f5;
   border-color: rgba(238, 241, 245, 0.25);
 }
-.host-chip:hover::after { content: " ⧉"; font-size: 11px; }
+.host-chip::after {
+  content: "复制主机名";
+  position: absolute;
+  bottom: calc(100% + 5px);
+  left: 50%;
+  transform: translateX(-50%) translateY(3px);
+  background: var(--bg-4);
+  border: 1px solid var(--line-strong);
+  color: var(--text-1);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1;
+  padding: 5px 9px;
+  border-radius: 6px;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s, transform 0.12s;
+  z-index: 5;
+}
+.host-chip:hover::after {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+/* 节点列标题(备注名)与改名铅笔 */
+.node-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.node-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rename-btn {
+  flex: none;
+  opacity: 0;
+  cursor: pointer;
+  color: var(--text-3);
+  font-size: 12px;
+  transition: opacity 0.15s, color 0.15s;
+}
+.node-title:hover .rename-btn { opacity: 1; }
+.rename-btn:hover { color: var(--text-1); }
 </style>

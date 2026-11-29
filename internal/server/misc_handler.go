@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -112,6 +114,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	for _, id := range sub.NodeIDs {
 		nodeSet[id] = true
 	}
+	slog.Info("events 订阅建立", "nodes", fmt.Sprint(sub.NodeIDs), "topics", fmt.Sprint(sub.Topics))
 
 	ch := s.hub.subscribe()
 	defer s.hub.unsubscribe(ch)

@@ -308,6 +308,8 @@ func (g *gateway) enterSteady(conn *websocket.Conn, nodeID string, cfg protocol.
 			if p, ok := parseEnv[protocol.SessionClosePayload](env); ok {
 				g.srv.terms.OnClose(ctx, g.srv.hub, g.srv.st, nodeID, p)
 			}
+		case protocol.TypeFileOpAck, protocol.TypeFileReadAck:
+			g.onFileAck(nodeID, env)
 		case protocol.TypeError:
 			var ep protocol.ErrorPayload
 			if b, _ := json.Marshal(env.Payload); json.Unmarshal(b, &ep) == nil {
@@ -321,8 +323,25 @@ func (g *gateway) enterSteady(conn *websocket.Conn, nodeID string, cfg protocol.
 	}
 }
 
-func (g *gateway) onHeartbeat(ctx context.Context, nodeID string, env *protocol.Envelope) {
-	raw, _ := json.Marshal(env.Payload)
+// onFileAck 文件操作/读取回执:按原类型对应 topic 转推 events(浏览器文件管理器
+// 与查看器按 request_id 匹配),并唤醒 fileBridge 同步等待方(MCP file 工具)。
+func (g *gateway) onFileAck(nodeID string, env *protocol.Envelope) {
+	topic := "file.op"
+	if env.Type == protocol.TypeFileReadAck {
+		topic = "file.read"
+	}
+	g.srv.hub.publish(topic, nodeID, env.Payload)
+	if b, err := json.Marshal(env.Payload); err == nil {
+		var p struct {
+			RequestID string `json:"request_id"`
+		}
+		if json.Unmarshal(b, &p) == nil && p.RequestID != "" {
+			g.srv.fileBridge.deliver(p.RequestID, env.Payload)
+		}
+	}
+}
+
+func (g *gateway) onHeartbeat(ctx context.Context, nodeID string, env *protocol.Envelope) {	raw, _ := json.Marshal(env.Payload)
 	var p protocol.HeartbeatPayload
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return
