@@ -20,20 +20,28 @@ const editing = ref(false)
 const editBuf = ref('')
 const saving = ref(false)
 
-// ack 等待(request_id → resolve;file.read 与 file.op 共用监听)
+// ack 等待(request_id → resolve;file.read 与 file.op 共用监听)。
+// 回执可能早于 REST 响应到达(WSS 推送与 HTTP 响应竞速),早到的先入缓存池
+// (上限 50 条 FIFO),wait 注册时先认领,否则必 15s 超时。
 const pending = new Map<string, (ack: any) => void>()
+const ackCache = new Map<string, any>()
 let off: (() => void) | null = null
 off = onEvent((ev) => {
   const rid = ev.payload?.request_id
-  if (!rid) return
+  if (!rid || (ev.topic !== 'file.read' && ev.topic !== 'file.op')) return
   const cb = pending.get(rid)
-  if (cb && (ev.topic === 'file.read' || ev.topic === 'file.op')) {
+  if (cb) {
     pending.delete(rid)
     cb(ev.payload)
+    return
   }
+  ackCache.set(rid, ev.payload)
+  if (ackCache.size > 50) { ackCache.delete(ackCache.keys().next().value as string) }
 })
 
 function wait(rid: string, ms = 15000): Promise<any> {
+  const cached = ackCache.get(rid)
+  if (cached) { ackCache.delete(rid); return Promise.resolve(cached) }
   return new Promise((resolve) => {
     pending.set(rid, resolve)
     setTimeout(() => { if (pending.has(rid)) { pending.delete(rid); resolve({ error: '响应超时' }) } }, ms)

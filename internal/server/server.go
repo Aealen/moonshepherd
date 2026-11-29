@@ -278,6 +278,8 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ck, err := r.Cookie(sessionCookie)
 		if err != nil || s.sessions.Get(ck.Value) == nil {
+			slog.Warn("会话认证失败", "path", r.URL.Path, "has_cookie", err == nil,
+				"is_ws", r.Header.Get("Upgrade") == "websocket")
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "请先登录")
 			return
 		}
