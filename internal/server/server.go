@@ -2,8 +2,12 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -83,23 +87,53 @@ func New(opt Options, st *store.Store, box *credenc.Box) (*Server, error) {
 // Handler 供测试与自定义 server 使用。
 func (s *Server) Handler() http.Handler { return s.router }
 
-// ListenAndServe 启动 HTTP(S) 服务。
-func (s *Server) ListenAndServe() error {
+// ListenAndServe 启动 HTTP(S) 服务；ctx 取消时优雅关闭：
+// 停止接受新连接，等待在途请求完成（最长 10s），随后正常返回。
+// 此前信号只取消了 ctx 而 HTTP Server 无人关闭，进程会永久阻塞，
+// 表现为 Ctrl+C / kill 都退不出去，只能 kill -9。
+func (s *Server) ListenAndServe(ctx context.Context) error {
 	srv := &http.Server{
 		Addr:              s.opt.Addr,
 		Handler:           s.router,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	if s.opt.TLSCertFile != "" && s.opt.TLSKeyFile != "" {
-		slog.Info("面板启动（TLS）", "addr", s.opt.Addr)
-		return srv.ListenAndServeTLS(s.opt.TLSCertFile, s.opt.TLSKeyFile)
+	ln, err := net.Listen("tcp", s.opt.Addr)
+	if err != nil {
+		return err
 	}
-	if !s.opt.Dev {
+	if s.opt.TLSCertFile != "" && s.opt.TLSKeyFile != "" {
+		cert, err := tls.LoadX509KeyPair(s.opt.TLSCertFile, s.opt.TLSKeyFile)
+		if err != nil {
+			ln.Close()
+			return fmt.Errorf("加载 TLS 证书失败: %w", err)
+		}
+		ln = tls.NewListener(ln, &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		})
+		slog.Info("面板启动（TLS）", "addr", s.opt.Addr)
+	} else if !s.opt.Dev {
 		slog.Warn("面板以明文 HTTP 启动——仅建议本地调试；公网部署请启用 TLS 或前置反代（docs/05 §3.1）", "addr", s.opt.Addr)
 	} else {
 		slog.Info("面板启动（开发模式）", "addr", s.opt.Addr)
 	}
-	return srv.ListenAndServe()
+
+	go func() {
+		<-ctx.Done()
+		slog.Info("收到退出信号，面板开始优雅关闭（最长 10s）")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			slog.Warn("面板关闭超时，存在未完成的在途请求", "err", err)
+		}
+	}()
+
+	err = srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		slog.Info("面板已退出")
+		return nil
+	}
+	return err
 }
 
 // StartBackground 后台维护任务：过期指令清理 + metrics 保留策略。

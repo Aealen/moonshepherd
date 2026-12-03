@@ -8,6 +8,7 @@ import {
 } from 'naive-ui'
 import { api, fmtAgo, fmtTime, type Node, type Page, type RegistrationToken } from '../api'
 import { onEvent } from '../api/ws'
+import { copyText } from '../utils/clipboard'
 import NetSeriesCard from '../components/NetSeriesCard.vue'
 
 const router = useRouter()
@@ -250,8 +251,8 @@ function installCmd() {
 }
 
 async function copy(text: string) {
-  await navigator.clipboard.writeText(text)
-  message.success('已复制')
+  const ok = await copyText(text)
+  ok ? message.success('已复制') : message.error('复制失败：当前为明文访问，浏览器剪贴板 API 不可用')
 }
 
 // ---------- 备注名(注册时默认取 hostname,改名即备注;与节点详情页同源 PATCH /nodes/{id}) ----------
