@@ -94,7 +94,9 @@ func main() {
 		os.Exit(1)
 	}
 	srv.StartBackground(ctx)
-	if err := srv.ListenAndServe(); err != nil {
+	// 优雅退出：SIGINT/SIGTERM 取消 ctx → ListenAndServe 关闭监听并等待在途请求
+	// （此前信号只停了后台任务,HTTP Server 无人关闭,进程 Ctrl+C 退不出去）。
+	if err := srv.ListenAndServe(ctx); err != nil {
 		slog.Error("面板退出", "err", err)
 		os.Exit(1)
 	}

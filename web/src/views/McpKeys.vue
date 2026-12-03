@@ -9,6 +9,7 @@ import {
   type DataTableColumns, type TreeOption,
 } from 'naive-ui'
 import { api, fmtAgo, type Node, type AppRow, type Page } from '../api'
+import { copyText } from '../utils/clipboard'
 
 const message = useMessage()
 
@@ -201,14 +202,16 @@ const columns: DataTableColumns<McpKey> = [
   },
 ]
 
-function copyPlaintext() {
-  navigator.clipboard.writeText(plaintext.value).then(() => message.success('已复制'))
+async function copyPlaintext() {
+  const ok = await copyText(plaintext.value)
+  ok ? message.success('已复制') : message.error('复制失败：明文访问下浏览器剪贴板受限，请手动选择复制')
 }
 
 // 接入信息卡:端点一键复制
 const mcpEndpoint = `${location.origin}/mcp`
-function copyEndpoint() {
-  navigator.clipboard.writeText(mcpEndpoint).then(() => message.success('端点地址已复制'))
+async function copyEndpoint() {
+  const ok = await copyText(mcpEndpoint)
+  ok ? message.success('端点地址已复制') : message.error('复制失败：明文访问下浏览器剪贴板受限，请手动选择复制')
 }
 
 onMounted(() => { load(); loadNodes(); loadApps() })

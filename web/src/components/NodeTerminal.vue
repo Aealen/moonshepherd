@@ -13,6 +13,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { api } from '../api'
 import { onEvent, onWsResumed, sendClient } from '../api/ws'
+import { copyText } from '../utils/clipboard'
 import { useTerminalStore } from '../stores/terminals'
 
 const props = defineProps<{ nodeID: string; nodeName: string; online: boolean; hasPty: boolean }>()
@@ -259,11 +260,21 @@ async function openSession() {
       if (e.type !== 'keydown') return true
       if (e.ctrlKey && e.shiftKey && (e.key === 'C' || e.key === 'c')) {
         const sel = term.getSelection()
-        if (sel) { navigator.clipboard.writeText(sel); message.success('已复制选区') }
+        if (sel) {
+          // handler 必须同步返回 boolean,复制结果异步提示
+          void copyText(sel).then((ok) => {
+            ok ? message.success('已复制选区') : message.error('复制失败：明文访问下请改用选中后 Ctrl+Insert')
+          })
+        }
         return false
       }
       if (e.ctrlKey && e.shiftKey && (e.key === 'V' || e.key === 'v')) {
-        navigator.clipboard.readText().then((t) => { if (t) sendClient({ type: 'session.input', session_id: cur.sessionID, data_b64: b64encode(t) }) })
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.readText().then((t) => { if (t) sendClient({ type: 'session.input', session_id: cur.sessionID, data_b64: b64encode(t) }) })
+        } else {
+          // 明文上下文无剪贴板读取 API：提示用终端原生粘贴（xterm 支持右键/中键粘贴）
+          message.info('当前为明文访问，浏览器不允许读取剪贴板；请在终端内右键粘贴或按 Shift+Insert')
+        }
         return false
       }
       return true
