@@ -341,7 +341,8 @@ func (g *gateway) onFileAck(nodeID string, env *protocol.Envelope) {
 	}
 }
 
-func (g *gateway) onHeartbeat(ctx context.Context, nodeID string, env *protocol.Envelope) {	raw, _ := json.Marshal(env.Payload)
+func (g *gateway) onHeartbeat(ctx context.Context, nodeID string, env *protocol.Envelope) {
+	raw, _ := json.Marshal(env.Payload)
 	var p protocol.HeartbeatPayload
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return
@@ -357,7 +358,24 @@ func (g *gateway) onHeartbeat(ctx context.Context, nodeID string, env *protocol.
 	if p.Disk != nil {
 		m.DiskUsed, m.DiskTotal = p.Disk.UsedGB, p.Disk.TotalGB
 	}
-	_ = g.srv.st.InsertMetric(ctx, m)
+	disks := make([]store.AlertDiskMetric, 0, len(p.Disks))
+	for _, d := range p.Disks {
+		disks = append(disks, store.AlertDiskMetric{Path: d.Path, UsedGB: d.UsedGB, TotalGB: d.TotalGB,
+			UsedBytes: d.UsedBytes, TotalBytes: d.TotalBytes})
+	}
+	if len(disks) == 0 && p.Disk != nil {
+		d := p.Disk
+		disks = append(disks, store.AlertDiskMetric{Path: d.Path, UsedGB: d.UsedGB, TotalGB: d.TotalGB,
+			UsedBytes: d.UsedBytes, TotalBytes: d.TotalBytes})
+	}
+	_, _ = g.srv.st.InsertMetricWithDisks(ctx, m, disks, store.AlertMetricValidity{
+		CPUValid: p.CPUValid || p.CPUPercent > 0, MemValid: p.Mem != nil, DiskValid: p.Disk != nil || len(p.Disks) > 0,
+	})
+	// The watcher only drains durable samples and never sends SMTP in the WSS read loop.
+	select {
+	case g.srv.alertWake <- struct{}{}:
+	default:
+	}
 	g.srv.hub.publish("node.snapshot", nodeID, p)
 }
 

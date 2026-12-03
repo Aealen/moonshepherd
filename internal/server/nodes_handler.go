@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -38,12 +39,40 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "node_not_found", "节点不存在")
 		return
 	}
-	metric, _, _ := s.st.LatestMetric(r.Context(), node.ID)
+	metric, ts, _ := s.st.LatestMetric(r.Context(), node.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"node":          node,
 		"online":        s.hub.online(node.ID),
-		"latest_metric": metric,
+		"latest_metric": s.nodeMetricView(r.Context(), metric, ts),
 	})
+}
+
+// nodeMetricView 概览快照的 API 形态:snake_case 字段与前端 Metric 类型对齐,
+// 并附最近一次挂载点明细(旧数据无明细时回退根盘标量)。
+func (s *Server) nodeMetricView(ctx context.Context, m *store.MetricIn, ts int64) map[string]any {
+	if m == nil {
+		return nil
+	}
+	disks := make([]map[string]any, 0, 4)
+	if latest, err := s.st.GetLatestMetricsForAlert(ctx); err == nil {
+		for _, snap := range latest {
+			if snap.NodeID != m.NodeID {
+				continue
+			}
+			for _, d := range snap.Disks {
+				disks = append(disks, map[string]any{
+					"path": d.Path, "used_gb": d.UsedGB, "total_gb": d.TotalGB,
+					"used_bytes": d.UsedBytes, "total_bytes": d.TotalBytes,
+				})
+			}
+			break
+		}
+	}
+	return map[string]any{
+		"node_id": m.NodeID, "ts": ts, "cpu": m.CPU, "mem_used": m.MemUsed, "mem_total": m.MemTotal,
+		"disk_used": m.DiskUsed, "disk_total": m.DiskTotal, "net_rx": m.NetRx, "net_tx": m.NetTx, "load1": m.Load1,
+		"disks": disks,
+	}
 }
 
 // handlePatchNode PATCH /nodes/{id}：改名/标签。

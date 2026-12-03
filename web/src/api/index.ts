@@ -65,6 +65,14 @@ export interface Node {
   created_at: number
 }
 
+export interface DiskMetric {
+  path: string
+  used_gb: number
+  total_gb: number
+  used_bytes?: number
+  total_bytes?: number
+}
+
 export interface Metric {
   node_id: string
   cpu: number
@@ -72,6 +80,7 @@ export interface Metric {
   mem_total: number
   disk_used: number
   disk_total: number
+  disks: DiskMetric[]
   net_rx: number
   net_tx: number
   load1: number
@@ -129,6 +138,45 @@ export interface ConfigVersion {
   apply_result: any
   created_by: string
   created_at: number
+}
+
+export type AlertThresholdKey = 'cpu_threshold_pct' | 'mem_threshold_pct' | 'disk_threshold_pct'
+
+export interface AlertSettings {
+  enabled: boolean
+  smtp: {
+    host: string
+    port: number
+    security: 'starttls' | 'tls'
+    username: string
+    from: string
+    recipients: string[]
+    has_password: boolean
+  }
+  rules: {
+    cpu_threshold_pct: number
+    mem_threshold_pct: number
+    disk_threshold_pct: number
+    consecutive_samples: number
+    send_recovery: boolean
+  }
+}
+
+export interface AlertSettingsUpdate {
+  enabled: boolean
+  smtp: Omit<AlertSettings['smtp'], 'has_password'> & {
+    password: string
+    clear_password?: boolean
+  }
+  rules: AlertSettings['rules']
+}
+
+export interface NodeAlertOverrides {
+  overrides: { enabled: boolean | null } & Record<AlertThresholdKey, number | null>
+  effective: { consecutive_samples: number; send_recovery: boolean } & Record<AlertThresholdKey, number>
+  global: { consecutive_samples: number; send_recovery: boolean } & Record<AlertThresholdKey, number>
+  global_enabled: boolean
+  effective_enabled: boolean
 }
 
 export interface AuditLog {

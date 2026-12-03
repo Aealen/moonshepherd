@@ -18,11 +18,25 @@ import (
 func collectHeartbeat() protocol.HeartbeatPayload {
 	p := protocol.HeartbeatPayload{}
 	p.CPUPercent, p.Load1 = cpuSnapshot()
+	p.CPUValid = p.CPUPercent >= 0 && p.CPUPercent <= 100
 	if mem, ok := memSnapshot(); ok {
 		p.Mem = mem
 	}
-	if d, ok := diskSnapshot(); ok {
-		p.Disk = d
+	if disks := diskSnapshots(); len(disks) > 0 {
+		p.Disks = disks
+		for i := range disks {
+			if disks[i].Path == "/" {
+				root := disks[i]
+				p.Disk = &root
+				break
+			}
+		}
+	}
+	if p.Disk == nil {
+		if d, ok := diskSnapshot(); ok {
+			p.Disk = d
+			p.Disks = []protocol.DiskSnapshot{*d}
+		}
 	}
 	p.Net = netSnapshot()
 	p.UptimeS = uptime()
@@ -58,9 +72,9 @@ func cpuSnapshot() (float64, float64) {
 	}
 	time.Sleep(200 * time.Millisecond)
 	i2, t2 := readStat()
-	if t2 <= t1 {
-		return 0, 0
-	}
+		if t2 <= t1 {
+			return -1, 0
+		}
 	used := (t2 - t1) - (i2 - i1)
 	percent := float64(used) / float64(t2-t1) * 100
 
@@ -102,6 +116,103 @@ func parseKB(line string) int64 {
 	return v
 }
 
+const maxDiskSnapshots = 64
+
+// diskSnapshots 从 /proc/self/mountinfo 采集当前 mount namespace 内的真实挂载点。
+// 排除伪文件系统,保留 bind mount(同设备不同路径可能有不同配额/可用空间)。
+func diskSnapshots() []protocol.DiskSnapshot {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil
+	}
+	mounts := parseMountInfo(string(data))
+	out := make([]protocol.DiskSnapshot, 0, len(mounts))
+	seen := make(map[string]struct{}, len(mounts))
+	for _, m := range mounts {
+		if _, ok := seen[m.mountPoint]; ok {
+			continue
+		}
+		seen[m.mountPoint] = struct{}{}
+		var st syscall.Statfs_t
+		if err := syscall.Statfs(m.mountPoint, &st); err != nil {
+			continue
+		}
+		total := st.Blocks * uint64(st.Bsize)
+		if total == 0 {
+			continue
+		}
+		free := st.Bavail * uint64(st.Bsize)
+		used := uint64(0)
+		if total > free {
+			used = total - free
+		}
+		out = append(out, protocol.DiskSnapshot{
+			Path: m.mountPoint, TotalGB: int64(total / 1e9), UsedGB: int64(used / 1e9),
+			UsedBytes: used, TotalBytes: total,
+		})
+		if len(out) >= maxDiskSnapshots {
+			break
+		}
+	}
+	return out
+}
+
+type mountInfoEntry struct {
+	mountPoint string
+	fsType     string
+}
+
+// parseMountInfo 解析 Linux mountinfo,挂载点字段按 proc 格式反转义(octal escapes)。
+// 伪文件系统不属于容量告警目标;排除临时/内核挂载,仅保留可用存储类文件系统。
+func parseMountInfo(data string) []mountInfoEntry {
+	pseudo := map[string]struct{}{
+		"proc": {}, "sysfs": {}, "devtmpfs": {}, "devpts": {}, "tmpfs": {}, "ramfs": {},
+		"cgroup": {}, "cgroup2": {}, "pstore": {}, "securityfs": {}, "debugfs": {},
+		"tracefs": {}, "configfs": {}, "fusectl": {}, "mqueue": {}, "hugetlbfs": {},
+		"autofs": {}, "nsfs": {}, "bpf": {}, "rpc_pipefs": {}, "binfmt_misc": {},
+	}
+	out := make([]mountInfoEntry, 0)
+	for _, line := range strings.Split(data, "\n") {
+		fields := strings.Fields(line)
+		sep := -1
+		for i, f := range fields {
+			if f == "-" {
+				sep = i
+				break
+			}
+		}
+		if sep < 6 || sep+1 >= len(fields) {
+			continue
+		}
+		fs := fields[sep+1]
+		if _, skip := pseudo[fs]; skip {
+			continue
+		}
+		point := unescapeMountField(fields[4])
+		if point == "" || point[0] != '/' {
+			continue
+		}
+		out = append(out, mountInfoEntry{mountPoint: point, fsType: fs})
+	}
+	return out
+}
+
+func unescapeMountField(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] == '\\' && i+3 < len(s) {
+			if v, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
+				b.WriteByte(byte(v))
+				i += 4
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
 func diskSnapshot() (*protocol.DiskSnapshot, bool) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs("/", &st); err != nil {
@@ -112,9 +223,11 @@ func diskSnapshot() (*protocol.DiskSnapshot, bool) {
 	if total == 0 {
 		return nil, false
 	}
-	return &protocol.DiskSnapshot{
-		Path: "/", TotalGB: int64(total / 1e9), UsedGB: int64((total - free) / 1e9),
-	}, true
+	used := uint64(0)
+	if total > free {
+		used = total - free
+	}
+	return &protocol.DiskSnapshot{Path: "/", TotalGB: int64(total / 1e9), UsedGB: int64(used / 1e9), UsedBytes: used, TotalBytes: total}, true
 }
 
 func uptime() int64 {

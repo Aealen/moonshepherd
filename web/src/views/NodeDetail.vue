@@ -3,9 +3,9 @@ import { computed, h, onActivated, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NCard, NTabs, NTabPane, NTag, NSpace, NButton, NDataTable, NDescriptions, NDescriptionsItem,
-  NProgress, NEmpty, NModal, NInput, NSelect, useMessage, type DataTableColumns,
+  NProgress, NEmpty, NModal, NInput, NInputNumber, NSelect, NSwitch, useMessage, type DataTableColumns,
 } from 'naive-ui'
-import { api, fmtAgo, fmtTime, type AppRow, type Command, type ConfigTarget, type Metric, type Node } from '../api'
+import { api, fmtAgo, fmtTime, type AlertThresholdKey, type NodeAlertOverrides, type AppRow, type Command, type ConfigTarget, type Metric, type Node } from '../api'
 import { onEvent } from '../api/ws'
 import { useTerminalStore } from '../stores/terminals'
 import AppDetailDrawer from '../components/AppDetailDrawer.vue'
@@ -34,12 +34,57 @@ const apps = ref<AppRow[]>([])
 const commands = ref<Command[]>([])
 const configs = ref<ConfigTarget[]>([])
 const tab = ref('overview')
+const alertOverrides = ref<NodeAlertOverrides | null>(null)
+const alertOverridesLoading = ref(false)
+const alertOverridesSaving = ref(false)
+const alertThresholds: { key: AlertThresholdKey; label: string }[] = [
+  { key: 'cpu_threshold_pct', label: 'CPU' },
+  { key: 'mem_threshold_pct', label: '内存' },
+  { key: 'disk_threshold_pct', label: '磁盘' },
+]
+
+async function loadAlertOverrides() {
+  alertOverridesLoading.value = true
+  try {
+    alertOverrides.value = await api.get<NodeAlertOverrides>(`/nodes/${nodeId}/alert-overrides`)
+  } catch (e: any) { message.error(e.message) }
+  finally { alertOverridesLoading.value = false }
+}
+
+function setAlertOverride(key: AlertThresholdKey, enabled: boolean) {
+  if (!alertOverrides.value) return
+  alertOverrides.value.overrides[key] = enabled
+    ? alertOverrides.value.global[key]
+    : null
+}
+
+function effectiveAlertThreshold(key: AlertThresholdKey): number {
+  if (!alertOverrides.value) return 0
+  return alertOverrides.value.overrides[key] ?? alertOverrides.value.global[key]
+}
+
+async function saveAlertOverrides() {
+  if (!alertOverrides.value) return
+  alertOverridesSaving.value = true
+  const overrides = alertOverrides.value.overrides
+  try {
+    await api.put(`/nodes/${nodeId}/alert-overrides`, {
+      enabled: overrides.enabled,
+      cpu_threshold_pct: overrides.cpu_threshold_pct,
+      mem_threshold_pct: overrides.mem_threshold_pct,
+      disk_threshold_pct: overrides.disk_threshold_pct,
+    })
+    message.success('节点告警阈值已保存')
+    await loadAlertOverrides()
+  } catch (e: any) { message.error(e.message) }
+  finally { alertOverridesSaving.value = false }
+}
 
 async function loadNode() {
   try {
     const data = await api.get<{ node: Node; latest_metric: Metric | null }>(`/nodes/${nodeId}`)
     node.value = data.node
-    metric.value = data.latest_metric
+    metric.value = data.latest_metric ? { ...data.latest_metric, disks: data.latest_metric.disks ?? [] } : null
   } catch (e: any) { message.error(e.message) }
 }
 
@@ -70,19 +115,23 @@ async function probeNow() {
 let off: (() => void) | null = null
 onMounted(() => {
   consumePendingTab()
-  loadNode(); loadApps(); loadCommands(); loadConfigs()
+  loadNode(); loadApps(); loadCommands(); loadConfigs(); loadAlertOverrides()
   off = onEvent((ev) => {
     if (ev.node_id !== nodeId) return
     if (ev.topic === 'node.snapshot' && tab.value === 'overview') {
-      const p = ev.payload
-      metric.value = {
-        node_id: nodeId,
-        cpu: p.cpu_percent ?? 0,
-        mem_used: p.mem?.used_mb ?? 0, mem_total: p.mem?.total_mb ?? 0,
-        disk_used: p.disk?.used_gb ?? 0, disk_total: p.disk?.total_gb ?? 0,
-        net_rx: p.net?.rx_kb_s ?? 0, net_tx: p.net?.tx_kb_s ?? 0,
-        load1: p.load1 ?? 0,
-      }
+        const p = ev.payload
+        const disks = Array.isArray(p.disks) ? [...p.disks] : []
+        const rootDisk = disks.find((disk: { path?: string }) => disk.path === '/') ?? p.disk
+        if (p.disk && !disks.some((disk: { path?: string }) => disk.path === '/')) disks.push(p.disk)
+        metric.value = {
+          node_id: nodeId,
+          cpu: p.cpu_percent ?? 0,
+          mem_used: p.mem?.used_mb ?? 0, mem_total: p.mem?.total_mb ?? 0,
+          disk_used: rootDisk?.used_gb ?? 0, disk_total: rootDisk?.total_gb ?? 0,
+          disks,
+          net_rx: p.net?.rx_kb_s ?? 0, net_tx: p.net?.tx_kb_s ?? 0,
+          load1: p.load1 ?? 0,
+        }
     } else if (ev.topic === 'report.updated') {
       loadApps()
     } else if (ev.topic === 'command.status') {
@@ -98,12 +147,22 @@ onUnmounted(() => off?.())
 onActivated(() => {
   consumePendingTab()
   loadNode()
+  loadAlertOverrides()
 })
 
 const memPct = computed(() =>
   metric.value && metric.value.mem_total ? Math.round((metric.value.mem_used / metric.value.mem_total) * 100) : null)
-const diskPct = computed(() =>
-  metric.value && metric.value.disk_total ? Math.round((metric.value.disk_used / metric.value.disk_total) * 100) : null)
+function diskPercentage(used: number, total: number): number | null {
+  return total > 0 ? Math.round((used / total) * 100) : null
+}
+
+const diskMetrics = computed(() => {
+  if (metric.value?.disks.length) return metric.value.disks
+  if (metric.value && metric.value.disk_total > 0) {
+    return [{ path: '/', used_gb: metric.value.disk_used, total_gb: metric.value.disk_total, used_bytes: 0, total_bytes: 0 }]
+  }
+  return []
+})
 // 首条心跳未到时(全 0)不渲染进度条,避免 NaN%
 const hasLiveMetric = computed(() =>
   !!metric.value && (metric.value.mem_total > 0 || metric.value.disk_total > 0 || metric.value.cpu > 0))
@@ -341,11 +400,12 @@ function adoptCandidate(c: ConfCandidate) {
               {{ metric.mem_used }} / {{ metric.mem_total }} MB
             </div>
           </n-card>
-          <n-card title="磁盘 /" size="small" style="width:260px">
-            <n-progress v-if="diskPct !== null" type="line" :percentage="diskPct" indicator-placement="inside"
-              :status="diskPct > 90 ? 'error' : diskPct > 75 ? 'warning' : 'success'" />
+          <n-card v-for="disk in diskMetrics" :key="disk.path" :title="`磁盘 ${disk.path}`" size="small" style="width:260px">
+            <n-progress v-if="diskPercentage(disk.used_gb, disk.total_gb) !== null" type="line"
+              :percentage="diskPercentage(disk.used_gb, disk.total_gb) ?? 0" indicator-placement="inside"
+              :status="(diskPercentage(disk.used_gb, disk.total_gb) ?? 0) > 90 ? 'error' : (diskPercentage(disk.used_gb, disk.total_gb) ?? 0) > 75 ? 'warning' : 'success'" />
             <div class="muted" style="margin-top:6px; font-size:12px">
-              {{ metric.disk_used }} / {{ metric.disk_total }} GB
+              {{ disk.used_gb }} / {{ disk.total_gb }} GB
             </div>
           </n-card>
           <n-card title="负载" size="small" style="width:180px">
@@ -378,6 +438,43 @@ function adoptCandidate(c: ConfCandidate) {
       <!-- 文件(docs/04 §11) -->
       <n-tab-pane name="files" tab="文件">
         <FileManager v-if="node" :nodeID="nodeId" :online="node.status === 'online'" />
+      </n-tab-pane>
+
+      <!-- 告警 -->
+      <n-tab-pane name="alerts" tab="告警">
+        <n-card size="small" :loading="alertOverridesLoading" style="max-width:760px">
+          <div class="muted" style="font-size:12px; margin-bottom:14px">
+            节点可单独调整阈值；未自定义的指标继承系统全局阈值。关闭本节点告警后该节点停止发信。
+          </div>
+          <div v-if="alertOverrides" style="display:flex; flex-direction:column; gap:4px">
+            <div style="display:flex; align-items:center; gap:10px; padding:10px 0; border-bottom:1px solid #333340">
+              <span style="font-weight:600">本节点告警</span>
+              <n-switch :value="alertOverrides.effective_enabled"
+                :disabled="!alertOverrides.global_enabled"
+                @update:value="alertOverrides.overrides.enabled = $event" />
+              <span class="muted" style="font-size:12px">
+                {{ alertOverrides.global_enabled ? (alertOverrides.effective_enabled ? '已启用' : '已停用') : '全局告警未启用' }}
+              </span>
+            </div>
+            <div v-for="item in alertThresholds" :key="item.key"
+              style="display:grid; grid-template-columns:minmax(80px, 1fr) auto minmax(180px, 1fr) minmax(140px, 1fr); gap:12px; align-items:center; padding:10px 0; border-bottom:1px solid #333340">
+              <span style="font-weight:600">{{ item.label }}</span>
+              <n-switch :value="alertOverrides.overrides[item.key] !== null"
+                @update:value="setAlertOverride(item.key, $event)" />
+              <div style="display:flex; align-items:center; gap:8px">
+                <n-input-number v-if="alertOverrides.overrides[item.key] !== null"
+                  v-model:value="alertOverrides.overrides[item.key]" :min="1" :max="100" />
+                <span v-else class="muted">继承全局 {{ alertOverrides.global[item.key] }}%</span>
+              </div>
+              <span class="muted" style="font-size:12px">有效阈值：{{ effectiveAlertThreshold(item.key) }}%</span>
+            </div>
+          </div>
+          <n-empty v-else-if="!alertOverridesLoading" description="暂时无法读取该节点的告警阈值" style="margin:20px 0" />
+          <n-space justify="end" style="margin-top:14px">
+            <n-button size="small" :disabled="!alertOverrides" :loading="alertOverridesLoading" @click="loadAlertOverrides">刷新</n-button>
+            <n-button size="small" type="primary" :disabled="!alertOverrides" :loading="alertOverridesSaving" @click="saveAlertOverrides">保存阈值</n-button>
+          </n-space>
+        </n-card>
       </n-tab-pane>
 
       <!-- 配置 -->

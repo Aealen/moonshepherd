@@ -45,8 +45,8 @@ const (
 	TypeFileRead    = "file.read"     // P→A 读文件
 	TypeFileReadAck = "file.read.ack" // A→P 内容/错误
 	// 文件管理器(docs/04 §11:树浏览 + 常用操作,一问一答 + 上传分片)
-	TypeFileOp     = "file.op"     // P→A list/write/mkdir/delete/move/copy/rename
-	TypeFileOpAck  = "file.op.ack" // A→P 操作结果
+	TypeFileOp          = "file.op"           // P→A list/write/mkdir/delete/move/copy/rename
+	TypeFileOpAck       = "file.op.ack"       // A→P 操作结果
 	TypeFileUploadChunk = "file.upload.chunk" // P→A 上传分片(base64)
 	TypeFileUploadDone  = "file.upload.done"  // P→A 上传完成(校验+就位)
 )
@@ -124,10 +124,10 @@ type RegisterAckPayload struct {
 // AgentVersion/ProtoVersion/Capabilities 可选上报(v0.1.0+):Agent 换二进制后重连即
 // 刷新面板节点表(版本/能力不再停留注册时旧值);老 Agent 不带,面板保留库中原值。
 type HelloPayload struct {
-	NodeID string `json:"node_id"`
-	TS     int64  `json:"ts"`
-	Nonce  string `json:"nonce"`
-	Sig    string `json:"sig"`
+	NodeID       string   `json:"node_id"`
+	TS           int64    `json:"ts"`
+	Nonce        string   `json:"nonce"`
+	Sig          string   `json:"sig"`
 	AgentVersion string   `json:"agent_version,omitempty"`
 	ProtoVersion string   `json:"proto_version,omitempty"`
 	Capabilities []string `json:"capabilities,omitempty"`
@@ -169,12 +169,14 @@ func VerifyHelloSig(nodeSecret string, h HelloPayload) bool {
 // ---------- 心跳与上报（docs/04 §5.1/§5.2） ----------
 
 type HeartbeatPayload struct {
-	CPUPercent float64       `json:"cpu_percent,omitempty"`
-	Mem        *MemSnapshot  `json:"mem,omitempty"`
-	Disk       *DiskSnapshot `json:"disk,omitempty"`
-	Net        *NetSnapshot  `json:"net,omitempty"`
-	Load1      float64       `json:"load1,omitempty"`
-	UptimeS    int64         `json:"uptime_s,omitempty"`
+	CPUPercent float64        `json:"cpu_percent,omitempty"`
+	CPUValid   bool           `json:"cpu_valid,omitempty"`
+	Mem        *MemSnapshot   `json:"mem,omitempty"`
+	Disk       *DiskSnapshot  `json:"disk,omitempty"`  // 旧版兼容:根文件系统
+	Disks      []DiskSnapshot `json:"disks,omitempty"` // 新版:所有可监控挂载点
+	Net        *NetSnapshot   `json:"net,omitempty"`
+	Load1      float64        `json:"load1,omitempty"`
+	UptimeS    int64          `json:"uptime_s,omitempty"`
 }
 
 type MemSnapshot struct {
@@ -183,9 +185,11 @@ type MemSnapshot struct {
 }
 
 type DiskSnapshot struct {
-	Path    string `json:"path"`
-	UsedGB  int64  `json:"used_gb"`
-	TotalGB int64  `json:"total_gb"`
+	Path       string `json:"path"`
+	UsedGB     int64  `json:"used_gb"`
+	TotalGB    int64  `json:"total_gb"`
+	UsedBytes  uint64 `json:"used_bytes,omitempty"`
+	TotalBytes uint64 `json:"total_bytes,omitempty"`
 }
 
 type NetSnapshot struct {
@@ -391,9 +395,9 @@ type FileEntry struct {
 	Name    string `json:"name"`
 	IsDir   bool   `json:"dir"`
 	Size    int64  `json:"size,omitempty"`
-	Mode    string `json:"mode,omitempty"`     // 如 -rw-r--r-- / drwxr-xr-x
-	ModTime int64  `json:"mtime,omitempty"`    // Unix 秒
-	NoPerm  bool   `json:"no_perm,omitempty"`  // 无法读取(占位提示,不报错)
+	Mode    string `json:"mode,omitempty"`    // 如 -rw-r--r-- / drwxr-xr-x
+	ModTime int64  `json:"mtime,omitempty"`   // Unix 秒
+	NoPerm  bool   `json:"no_perm,omitempty"` // 无法读取(占位提示,不报错)
 }
 
 // FileOpAckPayload 操作应答:成功按 Op 带结果,失败带 Error(含权限语义)。
@@ -424,9 +428,9 @@ type FileUploadDonePayload struct {
 
 // 文件管理约束(Agent 侧硬限制)。
 const (
-	MaxFileWriteBytes    = 512 << 10  // 单次写/编辑上限
-	MaxFileUploadBytes   = 256 << 20  // 单文件上传上限 256MB
-	FileUploadChunkBytes = 240 << 10  // 分片 ≤240KB(base64 后 < 1MiB 单帧)
+	MaxFileWriteBytes    = 512 << 10 // 单次写/编辑上限
+	MaxFileUploadBytes   = 256 << 20 // 单文件上传上限 256MB
+	FileUploadChunkBytes = 240 << 10 // 分片 ≤240KB(base64 后 < 1MiB 单帧)
 )
 
 // ---------- Agent 自更新(docs/01 §3.5;docs/04 §5.3 P1 落地) ----------

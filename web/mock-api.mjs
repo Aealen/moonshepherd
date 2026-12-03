@@ -34,10 +34,23 @@ function mkMetrics(nodeID, base) {
     cpu: Math.max(1, Math.min(97, base + Math.round(28 * Math.sin(i / 5) + (i * 13) % 17))),
     mem_used: 3800 + (i * 37) % 900, mem_total: 8192,
     disk_used: 210 + (i % 3), disk_total: 500,
+    disks: [
+      { path: '/', used_gb: 210 + (i % 3), total_gb: 500, used_bytes: (210 + (i % 3)) * 1_000_000_000, total_bytes: 500_000_000_000 },
+      { path: '/mnt/data', used_gb: 48 + (i % 5), total_gb: 200, used_bytes: (48 + (i % 5)) * 1_000_000_000, total_bytes: 200_000_000_000 },
+    ],
     net_rx: 120 + (i * 29) % 800, net_tx: 60 + (i * 17) % 400, load1: 0.4 + (i % 9) / 10,
   }))
 }
 const metrics = [...mkMetrics('n_light', 22), ...mkMetrics('n_aliyun', 48)]
+
+const mockAlertSettings = {
+  enabled: false,
+  smtp: { host: '', port: 587, security: 'starttls', username: '', from: '', recipients: [], has_password: false },
+  rules: { cpu_threshold_pct: 85, mem_threshold_pct: 90, disk_threshold_pct: 90, consecutive_samples: 2, send_recovery: true },
+}
+let mockSmtpPassword = ''
+const mockNodeAlertOverrides = new Map()
+const alertThresholdKeys = ['cpu_threshold_pct', 'mem_threshold_pct', 'disk_threshold_pct']
 
 // 应用:两节点共 9 个
 const apps = [
@@ -200,6 +213,62 @@ export function mockPlugin() {
 
         if (url === '/api/v1/audit-logs') return send(page(auditLogs, Number(q.get('page') ?? 1), Number(q.get('page_size') ?? 20)))
         if (url === '/api/v1/system/info') return send(json({ panel_version: mockPanelVersion, go_version: 'go1.27', os: 'windows', arch: 'amd64', data_dir: './data-dev', node_count: nodes.length, online_count: 2, app_count: apps.length, uptime_s: now() - start }))
+        if (url === '/api/v1/system/alert-settings' && req.method === 'GET') {
+          return send(json({ ...mockAlertSettings, smtp: { ...mockAlertSettings.smtp, recipients: [...mockAlertSettings.smtp.recipients], has_password: !!mockSmtpPassword } }))
+        }
+        if (url === '/api/v1/system/alert-settings' && req.method === 'PUT') {
+          let raw = ''
+          req.on('data', (c) => { raw += c })
+          req.on('end', () => {
+            try {
+              const body = JSON.parse(raw || '{}')
+              mockAlertSettings.enabled = !!body.enabled
+              mockAlertSettings.smtp = {
+                host: body.smtp?.host ?? '',
+                port: Number(body.smtp?.port ?? 587),
+                security: body.smtp?.security === 'tls' ? 'tls' : 'starttls',
+                username: body.smtp?.username ?? '',
+                from: body.smtp?.from ?? '',
+                recipients: Array.isArray(body.smtp?.recipients) ? body.smtp.recipients : [],
+                has_password: !!mockSmtpPassword,
+              }
+              if (body.smtp?.clear_password) mockSmtpPassword = ''
+              else if (typeof body.smtp?.password === 'string' && body.smtp.password !== '') mockSmtpPassword = body.smtp.password
+              mockAlertSettings.smtp.has_password = !!mockSmtpPassword
+              Object.assign(mockAlertSettings.rules, body.rules ?? {})
+              return send(json({ ...mockAlertSettings, smtp: { ...mockAlertSettings.smtp, recipients: [...mockAlertSettings.smtp.recipients] } }))
+            } catch {
+              return send(json({ error: { code: 'invalid_json', message: '请求格式无效' } }, 400))
+            }
+          })
+          return
+        }
+        if (url === '/api/v1/system/alert-settings/test' && req.method === 'POST') return send(json({ sent: true }))
+        const mAlertOverrides = url.match(/^\/api\/v1\/nodes\/(n_\w+)\/alert-overrides$/)
+        if (mAlertOverrides && req.method === 'GET') {
+          const custom = mockNodeAlertOverrides.get(mAlertOverrides[1]) ?? { enabled: null, cpu_threshold_pct: null, mem_threshold_pct: null, disk_threshold_pct: null }
+          const overrides = { enabled: custom.enabled ?? null, ...Object.fromEntries(alertThresholdKeys.map((key) => [key, custom[key] ?? null])) }
+          const global = Object.fromEntries(alertThresholdKeys.map((key) => [key, mockAlertSettings.rules[key]]))
+          const effective = Object.fromEntries(alertThresholdKeys.map((key) => [key, overrides[key] ?? global[key]]))
+          return send(json({ overrides, effective, global, global_enabled: mockAlertSettings.enabled, effective_enabled: overrides.enabled ?? mockAlertSettings.enabled }))
+        }
+        if (mAlertOverrides && req.method === 'PUT') {
+          let raw = ''
+          req.on('data', (c) => { raw += c })
+          req.on('end', () => {
+            try {
+              const body = JSON.parse(raw || '{}')
+              const overrides = { enabled: body.enabled === null || body.enabled === undefined ? null : !!body.enabled, ...Object.fromEntries(alertThresholdKeys.map((key) => [key, body[key] === null || body[key] === undefined ? null : Number(body[key])])) }
+              mockNodeAlertOverrides.set(mAlertOverrides[1], overrides)
+              const global = Object.fromEntries(alertThresholdKeys.map((key) => [key, mockAlertSettings.rules[key]]))
+              const effective = Object.fromEntries(alertThresholdKeys.map((key) => [key, overrides[key] ?? global[key]]))
+              return send(json({ overrides, effective, global, global_enabled: mockAlertSettings.enabled, effective_enabled: overrides.enabled ?? mockAlertSettings.enabled }))
+            } catch {
+              return send(json({ error: { code: 'invalid_json', message: '请求格式无效' } }, 400))
+            }
+          })
+          return
+        }
         // 面板更新检查/执行(mock:execute 后 3s 翻转版本,模拟重启完成)
         if (url === '/api/v1/system/update-check') {
           return send(json({ current: mockPanelVersion, available: mockPanelVersion !== 'v0.1.1', latest: { version: 'v0.1.1', notes: 'v0.1.1\n\n- 指令中心批量下发:一键对多节点执行,批次视图聚合进度\n- 容器「更新镜像」:拉取最新镜像并按原配置重建\n- Web 终端重做:会话计时/全屏/速插命令条\n- Agent 形态收敛:systemd 服务与裸二进制\n- CI 双架构构建免 QEMU 模拟', url: 'https://github.com/Aealen/moonshepherd/releases/tag/v0.1.1', published_at: now() - 3600 }, mode: 'manual', arch: 'amd64' }))

@@ -29,17 +29,19 @@ type Options struct {
 
 // Server 牧云面板。
 type Server struct {
-	opt        Options
-	st         *store.Store
-	box        *credenc.Box
-	hub        *agentHub
-	sessions   *sessionStore    // 登录会话(Cookie)
-	terms      *panelSessions   // 终端会话(Web 终端,docs/04 §8)
-	logstream  *panelLogStreams // 容器日志流(docs/04 §9)
-	fileBridge *fileBridgeT     // MCP 文件同步等待桥
-	mcpSrv     *mcp.Server      // MCP 服务(docs/07)
-	limiter    *loginLimiter
-	router     http.Handler
+	opt         Options
+	st          *store.Store
+	box         *credenc.Box
+	hub         *agentHub
+	sessions    *sessionStore    // 登录会话(Cookie)
+	terms       *panelSessions   // 终端会话(Web 终端,docs/04 §8)
+	logstream   *panelLogStreams // 容器日志流(docs/04 §9)
+	fileBridge  *fileBridgeT     // MCP 文件同步等待桥
+	mcpSrv      *mcp.Server      // MCP 服务(docs/07)
+	limiter     *loginLimiter
+	alertMailer alertMailSender
+	alertWake   chan struct{}
+	router      http.Handler
 }
 
 // New 组装面板。
@@ -51,15 +53,17 @@ func New(opt Options, st *store.Store, box *credenc.Box) (*Server, error) {
 		opt.DistDir = "distro-bin"
 	}
 	s := &Server{
-		opt:        opt,
-		st:         st,
-		box:        box,
-		hub:        newHub(),
-		sessions:   newSessionStore(),
-		terms:      newPanelSessions(),
-		logstream:  newPanelLogStreams(),
-		fileBridge: newFileBridge(),
-		limiter:    newLoginLimiter(),
+		opt:         opt,
+		st:          st,
+		box:         box,
+		hub:         newHub(),
+		sessions:    newSessionStore(),
+		terms:       newPanelSessions(),
+		logstream:   newPanelLogStreams(),
+		fileBridge:  newFileBridge(),
+		limiter:     newLoginLimiter(),
+		alertMailer: smtpAlertSender{},
+		alertWake:   make(chan struct{}, 1),
 	}
 	// MCP 服务注入面板能力(PanelDeps 桥接见 mcp_bridge.go)。
 	// 缺此赋值时 mcpSrv 为 nil,POST /mcp 触发 nil pointer panic(表现为 Empty reply)。
@@ -105,6 +109,7 @@ func (s *Server) StartBackground(ctx context.Context) {
 			}
 		}
 	}()
+	go s.runAlertWorker(ctx)
 }
 
 func (s *Server) buildRouter() http.Handler {
@@ -132,6 +137,9 @@ func (s *Server) buildRouter() http.Handler {
 			auth.Post("/auth/logout", s.handleLogout)
 			auth.Get("/auth/me", s.handleMe)
 			auth.Put("/auth/password", s.handleChangePassword)
+			auth.Get("/system/alert-settings", s.handleGetAlertSettings)
+			auth.Put("/system/alert-settings", s.handlePutAlertSettings)
+			auth.Post("/system/alert-settings/test", s.handleTestAlertEmail)
 			auth.Get("/system/update-check", s.handleUpdateCheck)
 			auth.Post("/system/update-execute", s.handleUpdateExecute)
 			auth.Get("/system/update-progress", s.handleUpdateProgress)
@@ -144,6 +152,8 @@ func (s *Server) buildRouter() http.Handler {
 			auth.Delete("/nodes/registration-tokens/{id}", s.handleRevokeToken)
 
 			auth.Get("/nodes/{id}", s.handleGetNode)
+			auth.Get("/nodes/{id}/alert-overrides", s.handleGetNodeAlertOverrides)
+			auth.Put("/nodes/{id}/alert-overrides", s.handlePutNodeAlertOverrides)
 			auth.Patch("/nodes/{id}", s.handlePatchNode)
 			auth.Post("/nodes/{id}/disable", s.handleDisableNode)
 			auth.Post("/nodes/{id}/enable", s.handleEnableNode)

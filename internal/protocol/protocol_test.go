@@ -21,6 +21,31 @@ func TestEnvelopeMarshal(t *testing.T) {
 	}
 }
 
+func TestHeartbeatDiskBackwardCompatibility(t *testing.T) {
+	var old HeartbeatPayload
+	if err := json.Unmarshal([]byte(`{"cpu_percent":12,"disk":{"path":"/","used_gb":1,"total_gb":10}}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	if old.Disk == nil || old.Disk.Path != "/" || old.Disk.TotalGB != 10 || len(old.Disks) != 0 {
+		t.Fatalf("旧版单盘心跳应保持兼容: %+v", old)
+	}
+
+	payload := HeartbeatPayload{Disk: &DiskSnapshot{Path: "/", UsedGB: 1, TotalGB: 10}, Disks: []DiskSnapshot{
+		{Path: "/", UsedBytes: 1, TotalBytes: 10}, {Path: "/data", UsedBytes: 8, TotalBytes: 20},
+	}}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundtrip HeartbeatPayload
+	if err := json.Unmarshal(b, &roundtrip); err != nil {
+		t.Fatal(err)
+	}
+	if len(roundtrip.Disks) != 2 || roundtrip.Disks[1].Path != "/data" || roundtrip.Disks[1].TotalBytes != 20 {
+		t.Fatalf("多挂载点心跳序列化往返失败: %s", b)
+	}
+}
+
 func TestHelloSigVerify(t *testing.T) {
 	secret := "sec_abc"
 	h := HelloPayload{NodeID: "n_1", TS: 1761139200, Nonce: "nonce1"}
