@@ -52,6 +52,9 @@ let mockSmtpPassword = ''
 const mockNodeAlertOverrides = new Map()
 const alertThresholdKeys = ['cpu_threshold_pct', 'mem_threshold_pct', 'disk_threshold_pct']
 
+// 访问安全(mock:内存态,重启 vite 恢复默认)
+const mockAccessSecurity = { mode: 'require_tls', plaintext_cidrs: [] }
+
 // 应用:两节点共 9 个
 const apps = [
   { id: 1, node_id: 'n_light', node_name: '灯塔·Light-Tower', probe_name: 'docker', app_name: 'Gitea', app_type: 'docker', version: 'gitea/gitea:1.22', status: 'running', detail: { image: 'gitea/gitea:latest', ports: [{ ip: '0.0.0.0', public: 7111, private: 3000, type: 'tcp' }], id: 'a1f4c9e2b7', run_mode: 'compose', compose_project: 'gitea', compose_service: 'gitea', compose_project_working_dir: '/opt/gitea', compose_project_config_files: '/opt/gitea/docker-compose.yml', entrypoint: ['/usr/bin/entrypoint'], cmd: ['/usr/local/bin/gitea', 'web'], restart: 'unless-stopped', env: ['GITEA__database__DB_TYPE=sqlite3', 'GITEA__server__ROOT_URL=https://git.example.com', 'USER_UID=1000'] }, detected_at: now() - 60 },
@@ -213,6 +216,28 @@ export function mockPlugin() {
 
         if (url === '/api/v1/audit-logs') return send(page(auditLogs, Number(q.get('page') ?? 1), Number(q.get('page_size') ?? 20)))
         if (url === '/api/v1/system/info') return send(json({ panel_version: mockPanelVersion, go_version: 'go1.27', os: 'windows', arch: 'amd64', data_dir: './data-dev', node_count: nodes.length, online_count: 2, app_count: apps.length, uptime_s: now() - start }))
+        if (url === '/api/v1/system/access-security' && req.method === 'GET') {
+          const secure = req.socket?.encrypted === true
+          return send(json({ ...mockAccessSecurity, plaintext_cidrs: [...mockAccessSecurity.plaintext_cidrs], effective_mode: mockAccessSecurity.mode, overridden: '', secure_request: secure, plaintext_allowed: secure || mockAccessSecurity.mode !== 'require_tls' }))
+        }
+        if (url === '/api/v1/system/access-security' && req.method === 'PUT') {
+          let raw = ''
+          req.on('data', (c) => { raw += c })
+          req.on('end', () => {
+            try {
+              const body = JSON.parse(raw || '{}')
+              if (body.mode === 'allow_plaintext' && body.confirm !== 'PLAINTEXT') {
+                return send(json({ error: { code: 'confirmation_required', message: '切换为完全明文需二次确认（输入 PLAINTEXT）' } }, 400))
+              }
+              mockAccessSecurity.mode = body.mode
+              mockAccessSecurity.plaintext_cidrs = Array.isArray(body.plaintext_cidrs) ? body.plaintext_cidrs : []
+              return send(json({ ok: true, mode: mockAccessSecurity.mode, effective_mode: mockAccessSecurity.mode, overridden: '', needs_relogin: false }))
+            } catch {
+              return send(json({ error: { code: 'invalid_json', message: '请求格式无效' } }, 400))
+            }
+          })
+          return
+        }
         if (url === '/api/v1/system/alert-settings' && req.method === 'GET') {
           return send(json({ ...mockAlertSettings, smtp: { ...mockAlertSettings.smtp, recipients: [...mockAlertSettings.smtp.recipients], has_password: !!mockSmtpPassword } }))
         }

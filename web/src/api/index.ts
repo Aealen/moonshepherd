@@ -142,6 +142,18 @@ export interface ConfigVersion {
 
 export type AlertThresholdKey = 'cpu_threshold_pct' | 'mem_threshold_pct' | 'disk_threshold_pct'
 
+// ---------- 访问安全 ----------
+export type AccessMode = 'require_tls' | 'lan_plaintext' | 'allow_plaintext'
+
+export interface AccessSecurity {
+  mode: AccessMode
+  effective_mode: AccessMode
+  overridden: '' | 'cli' | 'dev'
+  plaintext_cidrs: string[]
+  secure_request: boolean
+  plaintext_allowed: boolean
+}
+
 export interface AlertSettings {
   enabled: boolean
   smtp: {

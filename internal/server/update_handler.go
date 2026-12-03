@@ -56,6 +56,12 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		scheme = "http"
 	}
 	downloadURL := scheme + "://" + r.Host + "/dist/herd-linux-" + arch
+	// Agent 侧只接受 https(本机调试除外);明文部署下提前拒绝,避免下发必然失败的指令。
+	if scheme == "http" && !isLoopbackHost(r.Host) {
+		writeErr(w, http.StatusConflict, "tls_required",
+			"Agent 自更新要求面板使用 HTTPS(或本机访问)。当前为明文地址，请配置 TLS/前置反代后再升级，或在目标节点手动替换二进制。")
+		return
+	}
 
 	cmd, err := s.createCommandFor(r, nodeID, protocol.CmdAgentUpdate, protocol.AgentUpdatePayload{
 		Version:     version.Version,

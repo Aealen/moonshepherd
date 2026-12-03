@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -23,8 +24,11 @@ type Options struct {
 	TLSCertFile string // 手动证书（可选；默认建议前置反代）
 	TLSKeyFile  string
 	DistDir     string // Agent 二进制分发目录（install.sh 下载源，docs/01 §4.2 通道③）
-	Dev         bool   // 开发模式：不校验 Cookie Secure（本地 http 调试）
+	Dev         bool   // 开发模式：等同放开明文访问（本地 http 调试）
 	TrustProxy  bool   // 信任反代安全头：X-Forwarded-Proto=https 视为已 TLS（前置 Caddy/Nginx 时开启，docs/05 §3.1）
+	// AccessMode 命令行/环境变量强制访问模式（逃生口）：非空时优先于数据库设置，
+	// 用于「误设为强制加密后无法登录」的现场救援。取值见 store.ParseAccessMode。
+	AccessMode string
 }
 
 // Server 牧云面板。
@@ -41,7 +45,10 @@ type Server struct {
 	limiter     *loginLimiter
 	alertMailer alertMailSender
 	alertWake   chan struct{}
-	router      http.Handler
+	// accessMode 生效的访问模式缓存：启动时从库加载，PUT 时更新。
+	// 每请求读库会与单连接 SQLite 争用，故只缓存字符串。
+	accessMode atomic.Value // store.AccessMode
+	router     http.Handler
 }
 
 // New 组装面板。
@@ -68,6 +75,7 @@ func New(opt Options, st *store.Store, box *credenc.Box) (*Server, error) {
 	// MCP 服务注入面板能力(PanelDeps 桥接见 mcp_bridge.go)。
 	// 缺此赋值时 mcpSrv 为 nil,POST /mcp 触发 nil pointer panic(表现为 Empty reply)。
 	s.mcpSrv = mcp.NewServer(mcpDeps{s})
+	s.loadAccessMode(context.Background())
 	s.router = s.buildRouter()
 	return s, nil
 }
@@ -124,19 +132,26 @@ func (s *Server) buildRouter() http.Handler {
 	// 一键安装与 Agent 二进制下发（docs/01 §4.2 通道③；公开——二进制无秘密,注册仍需 Token）
 	r.Get("/install.sh", s.handleInstallSh)
 
-	// MCP 入口(Key 自认证,不走会话;docs/07 §6)
-	r.Post("/mcp", s.mcpSrv.HandleHTTP)
+	// MCP 入口(Key 自认证,不走会话;docs/07 §6)。
+	// 携带 Key 凭据,同样受「访问安全」约束:强制加密时明文来源不许调用。
+	r.Group(func(mcp chi.Router) {
+		mcp.Use(s.enforceAccessMode)
+		mcp.Post("/mcp", s.mcpSrv.HandleHTTP)
+	})
 	r.Get("/dist/herd-linux-{arch}", s.handleDistBinary)
 	r.Get("/dist/herd-linux-{arch}/sha256", s.handleDistSHA256)
 
 	// REST API（docs/06）
 	r.Route("/api/v1", func(api chi.Router) {
+		api.Use(s.enforceAccessMode)
 		api.Post("/auth/login", s.handleLogin)
 		api.Group(func(auth chi.Router) {
 			auth.Use(s.requireSession)
 			auth.Post("/auth/logout", s.handleLogout)
 			auth.Get("/auth/me", s.handleMe)
 			auth.Put("/auth/password", s.handleChangePassword)
+			auth.Get("/system/access-security", s.handleGetAccessSecurity)
+			auth.Put("/system/access-security", s.handlePutAccessSecurity)
 			auth.Get("/system/alert-settings", s.handleGetAlertSettings)
 			auth.Put("/system/alert-settings", s.handlePutAlertSettings)
 			auth.Post("/system/alert-settings/test", s.handleTestAlertEmail)
@@ -225,14 +240,15 @@ func (s *Server) buildRouter() http.Handler {
 }
 
 // sessionCookie 构造会话 Cookie（HttpOnly/Secure/SameSite=Strict，docs/05 §3.2）。
-// Secure 由部署形态决定：开发模式（本地 http）关闭，其余一律开启。
-func (s *Server) sessionCookie(value string, maxAge int) *http.Cookie {
+// Secure 按"本次请求是否加密"决定：HTTPS 来源加 Secure；明文放行模式下不加，
+// 否则浏览器会静默丢弃 Cookie，表现为登录后立即弹回登录页。
+func (s *Server) sessionCookie(r *http.Request, value string, maxAge int) *http.Cookie {
 	return &http.Cookie{
 		Name:     sessionCookie,
 		Value:    value,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   !s.opt.Dev,
+		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   maxAge,
 	}

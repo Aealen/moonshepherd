@@ -226,3 +226,13 @@ CREATE TABLE IF NOT EXISTS alert_outbox (
     sent_at          INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_alert_outbox_pending ON alert_outbox (sent_at, next_attempt_at, id);
+
+-- 面板访问安全设置：单例。access_mode 取 require_tls / lan_plaintext / allow_plaintext。
+-- plaintext_cidrs 为明文字段: JSON 数组,留空=该档位默认最大范围;
+-- 仅影响"是否接受明文访问",不负责启用 HTTPS;证书仍需 TLS 参数或前置反代。
+CREATE TABLE IF NOT EXISTS server_settings (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    access_mode     TEXT NOT NULL DEFAULT 'require_tls',
+    plaintext_cidrs TEXT NOT NULL DEFAULT '[]',
+    updated_at      INTEGER NOT NULL DEFAULT 0
+);

@@ -33,7 +33,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.limiter.RecordSuccess(userKey)
 	sess := s.sessions.Create(u.ID, u.Username)
-	http.SetCookie(w, s.sessionCookie(sess.ID, int(sessionAbsTTL.Seconds())))
+	http.SetCookie(w, s.sessionCookie(r, sess.ID, int(sessionAbsTTL.Seconds())))
 	s.st.AddAudit(r.Context(), u.ID, u.Username, "auth.login", "", "", ip)
 	writeJSON(w, http.StatusOK, map[string]any{"username": u.Username, "role": u.Role, "expires_at": sess.ExpiresAt.Unix()})
 }
@@ -43,7 +43,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if ck, err := r.Cookie(sessionCookie); err == nil {
 		s.sessions.Destroy(ck.Value)
 	}
-	http.SetCookie(w, s.sessionCookie("", -1))
+	http.SetCookie(w, s.sessionCookie(r, "", -1))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

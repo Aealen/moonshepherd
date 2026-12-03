@@ -4,6 +4,8 @@
 //
 //	moon server [--data ./data] [--addr :8080] [--tls-cert c --tls-key k] [--dev]
 //	            [--trust-proxy]                        # 前置反代时信任 X-Forwarded-Proto
+//	            [--access-mode require_tls|lan_plaintext|allow_plaintext]
+//	                                                   # 强制访问模式(逃生口,覆盖系统页设置)
 //	            [--admin-password <初始密码>]   # 仅首次初始化管理员时使用
 //	moon version
 package main
@@ -54,6 +56,7 @@ func main() {
 		distDir    = fs.String("dist-dir", envOr("HERD_DIST_DIR", "distro-bin"), "Agent 二进制分发目录（install.sh 下载源，docs/01 §4.2）")
 		dev        = fs.Bool("dev", false, "开发模式（本地 http：Cookie 不加 Secure、放宽回环限制）")
 		trustProxy = fs.Bool("trust-proxy", envBool("HERD_TRUST_PROXY"), "信任反代安全头（X-Forwarded-Proto=https 视为已 TLS；前置 Caddy/Nginx 反代时开启，docs/05 §3.1）")
+		accessMode = fs.String("access-mode", envOr("HERD_ACCESS_MODE", ""), "强制访问模式 require_tls|lan_plaintext|allow_plaintext（逃生口：覆盖系统页设置，误配置导致无法登录时使用）")
 		adminPass  = fs.String("admin-password", "", "首次初始化的管理员密码（缺省则生成随机密码打印一次）")
 	)
 	_ = fs.Parse(os.Args[1:])
@@ -84,7 +87,7 @@ func main() {
 	srv, err := server.New(server.Options{
 		DataDir: *dataDir, Addr: *addr,
 		TLSCertFile: *tlsCert, TLSKeyFile: *tlsKey, Dev: *dev,
-		DistDir: *distDir, TrustProxy: *trustProxy,
+		DistDir: *distDir, TrustProxy: *trustProxy, AccessMode: *accessMode,
 	}, st, box)
 	if err != nil {
 		slog.Error("组装面板失败", "err", err)
