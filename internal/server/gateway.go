@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -39,26 +38,17 @@ func newGateway(s *Server) *gateway {
 }
 
 func (g *gateway) handler(w http.ResponseWriter, r *http.Request) {
-	// 明文 ws:// 仅限调试场景：开发模式（本地/局域网联调）或本机回环（docs/04 §1）。
-	// 生产部署必须 TLS 或前置反代（docs/05 §3.1）；反代终结 TLS 后明文回源
-	// 以 X-Forwarded-Proto: https 声明（需 --trust-proxy 开启信任）。
-	if !g.srv.isSecureRequest(r) && !g.srv.opt.Dev {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil || !isLoopback(host) {
-			http.Error(w, "TLS required", http.StatusUpgradeRequired)
-			return
-		}
+	// 明文 ws:// 是否可用由「访问安全」三档模式统一决定（系统页可配），
+	// 默认仅 TLS / 可信反代 / 本机。生产部署见 docs/05 §3.1。
+	if !g.srv.allowsPlaintext(r) {
+		http.Error(w, "TLS required", http.StatusUpgradeRequired)
+		return
 	}
 	conn, err := g.up.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	go g.serve(conn)
-}
-
-func isLoopback(host string) bool {
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 func (g *gateway) serve(conn *websocket.Conn) {
@@ -341,7 +331,8 @@ func (g *gateway) onFileAck(nodeID string, env *protocol.Envelope) {
 	}
 }
 
-func (g *gateway) onHeartbeat(ctx context.Context, nodeID string, env *protocol.Envelope) {	raw, _ := json.Marshal(env.Payload)
+func (g *gateway) onHeartbeat(ctx context.Context, nodeID string, env *protocol.Envelope) {
+	raw, _ := json.Marshal(env.Payload)
 	var p protocol.HeartbeatPayload
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return
@@ -357,7 +348,24 @@ func (g *gateway) onHeartbeat(ctx context.Context, nodeID string, env *protocol.
 	if p.Disk != nil {
 		m.DiskUsed, m.DiskTotal = p.Disk.UsedGB, p.Disk.TotalGB
 	}
-	_ = g.srv.st.InsertMetric(ctx, m)
+	disks := make([]store.AlertDiskMetric, 0, len(p.Disks))
+	for _, d := range p.Disks {
+		disks = append(disks, store.AlertDiskMetric{Path: d.Path, UsedGB: d.UsedGB, TotalGB: d.TotalGB,
+			UsedBytes: d.UsedBytes, TotalBytes: d.TotalBytes})
+	}
+	if len(disks) == 0 && p.Disk != nil {
+		d := p.Disk
+		disks = append(disks, store.AlertDiskMetric{Path: d.Path, UsedGB: d.UsedGB, TotalGB: d.TotalGB,
+			UsedBytes: d.UsedBytes, TotalBytes: d.TotalBytes})
+	}
+	_, _ = g.srv.st.InsertMetricWithDisks(ctx, m, disks, store.AlertMetricValidity{
+		CPUValid: p.CPUValid || p.CPUPercent > 0, MemValid: p.Mem != nil, DiskValid: p.Disk != nil || len(p.Disks) > 0,
+	})
+	// The watcher only drains durable samples and never sends SMTP in the WSS read loop.
+	select {
+	case g.srv.alertWake <- struct{}{}:
+	default:
+	}
 	g.srv.hub.publish("node.snapshot", nodeID, p)
 }
 

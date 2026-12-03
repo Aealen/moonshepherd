@@ -146,3 +146,93 @@ CREATE TABLE IF NOT EXISTS mcp_keys (
     last_used   INTEGER NOT NULL DEFAULT 0,
     created_at  INTEGER NOT NULL
 );
+
+-- 告警全局配置：仅保存加密后的 SMTP 密码；单例 id 固定为 1。
+CREATE TABLE IF NOT EXISTS global_alert_settings (
+    id                    INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled               INTEGER NOT NULL DEFAULT 0,
+    smtp_host             TEXT NOT NULL DEFAULT '',
+    smtp_port             INTEGER NOT NULL DEFAULT 587,
+    smtp_security         TEXT NOT NULL DEFAULT 'starttls',
+    smtp_username         TEXT NOT NULL DEFAULT '',
+    smtp_from             TEXT NOT NULL DEFAULT '',
+    smtp_recipients       TEXT NOT NULL DEFAULT '[]',
+    smtp_password_enc     TEXT NOT NULL DEFAULT '',
+    cpu_threshold_pct     REAL NOT NULL DEFAULT 85,
+    mem_threshold_pct     REAL NOT NULL DEFAULT 90,
+    disk_threshold_pct    REAL NOT NULL DEFAULT 90,
+    consecutive_samples   INTEGER NOT NULL DEFAULT 2,
+    send_recovery         INTEGER NOT NULL DEFAULT 1,
+    updated_at            INTEGER NOT NULL DEFAULT 0
+);
+
+-- 节点级阈值覆盖：NULL 表示继承全局值。
+CREATE TABLE IF NOT EXISTS node_alert_overrides (
+    node_id            TEXT PRIMARY KEY REFERENCES nodes (id) ON DELETE CASCADE,
+    enabled            INTEGER,
+    cpu_threshold_pct  REAL,
+    mem_threshold_pct  REAL,
+    disk_threshold_pct REAL,
+    updated_at         INTEGER NOT NULL DEFAULT 0
+);
+
+-- 资源历史快照对应的各挂载点磁盘数据。
+CREATE TABLE IF NOT EXISTS metric_disks (
+    metric_id  INTEGER NOT NULL REFERENCES metrics (id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    used_bytes INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (metric_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_metric_disks_path ON metric_disks (path);
+
+-- 新版心跳的指标有效性；旧行没有关联记录时由读取方按未知处理。
+CREATE TABLE IF NOT EXISTS metric_alert_validity (
+    metric_id INTEGER PRIMARY KEY REFERENCES metrics (id) ON DELETE CASCADE,
+    cpu_valid INTEGER NOT NULL DEFAULT 0,
+    mem_valid INTEGER NOT NULL DEFAULT 0,
+    disk_valid INTEGER NOT NULL DEFAULT 0
+);
+
+-- 告警状态按节点与指标键独立追踪；状态变更事件与状态更新在同一事务提交。
+CREATE TABLE IF NOT EXISTS alert_states (
+    node_id        TEXT NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
+    alert_key      TEXT NOT NULL,
+    active         INTEGER NOT NULL DEFAULT 0,
+    over_count     INTEGER NOT NULL DEFAULT 0,
+    last_sample_ts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (node_id, alert_key)
+);
+CREATE INDEX IF NOT EXISTS idx_alert_states_active ON alert_states (active, node_id);
+
+-- 每节点告警扫描游标，工作进程崩溃后可继续补扫。
+CREATE TABLE IF NOT EXISTS alert_metric_cursors (
+    node_id        TEXT PRIMARY KEY REFERENCES nodes (id) ON DELETE CASCADE,
+    last_sample_ts INTEGER NOT NULL DEFAULT 0
+);
+
+-- SMTP 发送 outbox：保留已发送记录，失败时延迟重试。
+CREATE TABLE IF NOT EXISTS alert_outbox (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id          TEXT NOT NULL,
+    alert_key        TEXT NOT NULL,
+    kind             TEXT NOT NULL CHECK (kind IN ('triggered', 'recovered')),
+    value_pct        REAL NOT NULL,
+    threshold_pct    REAL NOT NULL,
+    created_at       INTEGER NOT NULL,
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at  INTEGER NOT NULL DEFAULT 0,
+    last_error       TEXT NOT NULL DEFAULT '',
+    sent_at          INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_alert_outbox_pending ON alert_outbox (sent_at, next_attempt_at, id);
+
+-- 面板访问安全设置：单例。access_mode 取 require_tls / lan_plaintext / allow_plaintext。
+-- plaintext_cidrs 为明文字段: JSON 数组,留空=该档位默认最大范围;
+-- 仅影响"是否接受明文访问",不负责启用 HTTPS;证书仍需 TLS 参数或前置反代。
+CREATE TABLE IF NOT EXISTS server_settings (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    access_mode     TEXT NOT NULL DEFAULT 'require_tls',
+    plaintext_cidrs TEXT NOT NULL DEFAULT '[]',
+    updated_at      INTEGER NOT NULL DEFAULT 0
+);
