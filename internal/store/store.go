@@ -40,6 +40,11 @@ func Open(dataDir string) (*Store, error) {
 	// 增量迁移:CREATE TABLE IF NOT EXISTS 不改已存在的表,老库补列(ALTER 重复执行报 duplicate column,忽略)
 	for _, stmt := range []string{
 		`ALTER TABLE commands ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE nodes ADD COLUMN cpu_model TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE nodes ADD COLUMN cpu_cores INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE nodes ADD COLUMN virt TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE nodes ADD COLUMN kernel_version TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE nodes ADD COLUMN net_ifaces TEXT NOT NULL DEFAULT '[]'`,
 	} {
 		_, _ = db.Exec(stmt)
 	}

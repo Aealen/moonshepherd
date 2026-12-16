@@ -8,10 +8,26 @@ import { randomUUID } from 'node:crypto'
 const now = () => Math.floor(Date.now() / 1000)
 const start = now()
 
-function mkNode(id, name, hostname, os, osVer, arch, status, enabled = true) {
+// 网卡与地址仿真(心跳刷新入库,节点详情展示)
+const NET_IFACES = {
+  n_light: [
+    { name: 'eth0', mac: 'bc:24:11:2f:8a:01', addrs: ['192.168.1.10/24', 'fe80::42:dcff:fe2f:8a01/64'] },
+    { name: 'br-lan', mac: 'bc:24:11:2f:8a:02', addrs: ['10.10.0.1/16'] },
+  ],
+  n_aliyun: [
+    { name: 'eth0', mac: '00:16:3e:04:22:9c', addrs: ['172.19.42.11/20', 'fe80::216:3eff:fe04:229c/64'] },
+  ],
+  n_office: [
+    { name: 'Ethernet', mac: '8c:16:45:aa:1b:77', addrs: ['192.168.31.66/24'] },
+  ],
+}
+
+function mkNode(id, name, hostname, os, osVer, arch, status, enabled = true, hw = {}) {
   return {
     id, name, hostname, os_name: os, os_version: osVer, os_arch: arch,
     agent_version: 'main-d70fa47', proto_version: '1.0',
+    cpu_model: hw.cpu ?? '', cpu_cores: hw.cores ?? 0, virt: hw.virt ?? '', kernel_version: hw.kernel ?? '',
+    net_ifaces: NET_IFACES[id] ?? [],
     status, enabled, last_seen: now() - (status === 'online' ? 8 : 3600 * 5),
     tags: id === 'n_light' ? ['home', 'nas'] : id === 'n_aliyun' ? ['cloud', 'web'] : ['office'],
     capabilities: status === 'online' ? ['probe', 'exec', 'pty', 'docker'] : ['probe', 'exec'],
@@ -20,14 +36,21 @@ function mkNode(id, name, hostname, os, osVer, arch, status, enabled = true) {
 }
 
 const nodes = [
-  mkNode('n_light', '灯塔·Light-Tower', 'Light-Tower', 'Slackware', '14.2', 'amd64', 'online'),
-  mkNode('n_aliyun', '阿里云·杭州/web-01', 'iZbp1dbljj5cgoshjm7xdjZ', 'Alibaba Cloud Linux', '3', 'amd64', 'online'),
-  mkNode('n_office', '办公室演示机', 'DESKTOP-DEMO01', 'Ubuntu', '24.04', 'amd64', 'offline'),
+  mkNode('n_light', '灯塔·Light-Tower', 'Light-Tower', 'Slackware', '14.2', 'amd64', 'online', true, {
+    cpu: 'Intel(R) Celeron(R) N5105 @ 2.90GHz', cores: 4, virt: '物理机', kernel: '6.1.80-unraid',
+  }),
+  mkNode('n_aliyun', '阿里云·杭州/web-01', 'iZbp1dbljj5cgoshjm7xdjZ', 'Alibaba Cloud Linux', '3', 'amd64', 'online', true, {
+    cpu: 'Intel(R) Xeon(R) Platinum 8269CY CPU @ 2.50GHz', cores: 1, virt: 'kvm', kernel: '5.10.134-16.1.al8.x86_64',
+  }),
+  mkNode('n_office', '办公室演示机', 'DESKTOP-DEMO01', 'Ubuntu', '24.04', 'amd64', 'offline', true, {
+    cpu: 'AMD Ryzen 7 5800H with Radeon Graphics', cores: 8, virt: 'docker', kernel: '6.8.0-51-generic',
+  }),
 ]
 // 演示待升级态:灯塔版本落后于面板 main-d70fa47
 nodes[0].agent_version = 'main-9c1e2ab'
 
 // 心跳历史:在线节点 60 个点,cpu/mem 有波形
+const UPTOMES = { n_light: 5 * 86400 + 3600 + 26 * 60, n_aliyun: 13 * 3600 + 42 * 60, n_office: 86400 * 30 }
 function mkMetrics(nodeID, base) {
   return Array.from({ length: 60 }, (_, i) => ({
     node_id: nodeID, ts: now() - (59 - i) * 30,
@@ -39,6 +62,7 @@ function mkMetrics(nodeID, base) {
       { path: '/mnt/data', used_gb: 48 + (i % 5), total_gb: 200, used_bytes: (48 + (i % 5)) * 1_000_000_000, total_bytes: 200_000_000_000 },
     ],
     net_rx: 120 + (i * 29) % 800, net_tx: 60 + (i * 17) % 400, load1: 0.4 + (i % 9) / 10,
+    uptime_s: UPTOMES[nodeID] ?? 86400,
   }))
 }
 const metrics = [...mkMetrics('n_light', 22), ...mkMetrics('n_aliyun', 48)]
@@ -110,6 +134,96 @@ function json(data, status = 200, headers = {}) {
 function page(data, p = 1, ps = 20, total = data.length) {
   return json({ data: data.slice((p - 1) * ps, p * ps), page: p, page_size: ps, total })
 }
+
+// 资源历史仿真序列:主波周期按窗口点数缩放(各窗口视觉节奏不同),叠加次波扰动
+const HISTORY_WINDOWS = { '1h': [60, 60], '6h': [72, 300], '24h': [72, 1200], '7d': [84, 7200] }
+function genSeries(points, bucketS, base, amp, noise, floor, ceil, decimals = 1, cycles = 2.5) {
+  const t0 = now() - points * bucketS
+  return Array.from({ length: points }, (_, i) => {
+    const ph = (i / points) * Math.PI * 2 * cycles
+    const v = base + amp * Math.sin(ph) + Math.sin(i / 3.7) * noise + Math.sin(ph * 2.3) * amp * 0.25
+    const clamped = Math.max(floor, Math.min(ceil, v))
+    return { ts: t0 + i * bucketS, v: Number(clamped.toFixed(decimals)) }
+  })
+}
+function mkMetricHistory(nodeID, win) {
+  const [points, bucketS] = HISTORY_WINDOWS[win] ?? HISTORY_WINDOWS['1h']
+  // 窗口越长波形越缓(真实语义:小时级抖动,天级趋势)
+  const cycles = { '1h': 3, '6h': 2.5, '24h': 2, '7d': 1.5 }[win] ?? 2.5
+  // 每节点基线不同,看板上有区分度;磁盘走缓变(真实磁盘短期几乎不变)
+  const base = nodeID === 'n_light' ? 22 : nodeID === 'n_aliyun' ? 48 : 12
+  // 网络速率:正弦波动 0~1.5 MB/s;自定义指标:缓变序列
+  const net = Array.from({ length: points }, (_, i) => {
+    const ph = (i / points) * Math.PI * 2 * cycles
+    return { ts: t0(i), rx: Number((800 + 600 * Math.sin(ph) + (i * 37) % 200).toFixed(0)), tx: Number((300 + 250 * Math.sin(ph + 1)).toFixed(0)) }
+  })
+  function t0(i) { return now() - points * bucketS + i * bucketS }
+  const customDefs = MOCK_CUSTOM_METRICS.get(nodeID) ?? []
+  return {
+    window: win, bucket: bucketS,
+    cpu: genSeries(points, bucketS, base, 24, 6, 1, 98, 1, cycles),
+    mem: genSeries(points, bucketS, base + 28, 7, 2.5, 5, 97, 1, cycles),
+    load1: genSeries(points, bucketS, 0.6 + base / 40, 0.5, 0.15, 0, 6, 2, cycles),
+    net,
+    disks: [
+      { path: '/', points: genSeries(points, bucketS, nodeID === 'n_light' ? 42 : 61, 1.2, 0.3, 0, 99, 1, cycles) },
+      { path: '/mnt/data', points: genSeries(points, bucketS, 26, 0.8, 0.2, 0, 99, 1, cycles) },
+    ],
+    custom: customDefs.filter((d) => d.enabled).map((d, i) => ({
+      key: d.key, name: d.name, unit: d.unit,
+      points: genSeries(points, bucketS, d.mockBase ?? 50, d.mockAmp ?? 2, 0.5, 0, 1e6, d.key === 'traffic_left' ? 2 : 1, cycles * (i + 1) / 2),
+    })),
+  }
+}
+
+// 自定义指标定义(节点级,mock 内存态)
+const MOCK_CUSTOM_METRICS = new Map([
+  ['n_light', [
+    { key: 'traffic_left', name: '剩余流量', command: 'curl -s api.example | jq .left', unit: 'GB', enabled: true, mockBase: 812, mockAmp: 4 },
+    { key: 'online_devices', name: '在线设备', command: 'arp -a | wc -l', unit: '台', enabled: true, mockBase: 14, mockAmp: 3 },
+  ]],
+  ['n_aliyun', [
+    { key: 'traffic_left', name: '剩余流量', command: 'curl -s api.example | jq .left', unit: 'GB', enabled: true, mockBase: 1560, mockAmp: 8 },
+  ]],
+])
+
+// 线路探测仿真:灯塔 = 电信 CN2 / 联通 9929;阿里云 = NTT 中转。逐跳含特征段与普通跳。
+function mkHop(ip, line, isDns = false) {
+  return { ip, asn: 0, line: line || undefined, is_dns: isDns }
+}
+const mockRouteInfo = {
+  lines: ['CN2', '9929'],
+  probed_at: now() - 3600 * 5,
+  targets: [
+    {
+      target: '202.96.209.5 电信(上海)', line: 'CN2',
+      hops: [
+        mkHop('192.168.1.1'), mkHop('100.68.0.1'),
+        mkHop('59.43.130.145', 'CN2'), mkHop('59.43.182.102', 'CN2'),
+        mkHop('111.8.55.77'), mkHop('202.96.209.5', undefined, true),
+      ],
+    },
+    {
+      target: '202.106.0.20 联通(北京)', line: '9929',
+      hops: [
+        mkHop('192.168.1.1'), mkHop('10.120.96.1'),
+        mkHop('219.158.14.66', '联通169'), mkHop('192.168.99.1', '9929'),
+        mkHop('202.106.0.20', undefined, true),
+      ],
+    },
+    {
+      target: '221.131.143.69 移动(南京)', line: '移动CMI',
+      hops: [
+        mkHop('192.168.1.1'), mkHop('100.68.0.1'),
+        mkHop('29.4.116.1'), mkHop('223.120.24.10', '移动CMI'),
+        mkHop('221.131.143.69', undefined, true),
+      ],
+    },
+  ],
+}
+
+// 概览卡片顺序(面板级 mock 内存态;null = 默认顺序)
+const mockDashboardLayout = { value: null }
 
 export function mockPlugin() {
   return {
@@ -269,6 +383,54 @@ export function mockPlugin() {
           return
         }
         if (url === '/api/v1/system/alert-settings/test' && req.method === 'POST') return send(json({ sent: true }))
+        const mHistory = url.match(/^\/api\/v1\/nodes\/(n_\w+)\/metrics\/history$/)
+        if (mHistory && req.method === 'GET') {
+          const win = q.get('window') ?? '1h'
+          return send(json(mkMetricHistory(mHistory[1], win)))
+        }
+        const mCustom = url.match(/^\/api\/v1\/nodes\/(n_\w+)\/custom-metrics$/)
+        if (mCustom && req.method === 'GET') {
+          return send(json({ data: (MOCK_CUSTOM_METRICS.get(mCustom[1]) ?? []).map(({ mockBase, mockAmp, ...d }) => d), max: 16 }))
+        }
+        if (mCustom && req.method === 'PUT') {
+          let raw = ''
+          req.on('data', (c) => { raw += c })
+          req.on('end', () => {
+            try {
+              const body = JSON.parse(raw || '{}')
+              const rows = (body.metrics ?? []).map((m) => ({ ...m, enabled: m.enabled ?? true }))
+              MOCK_CUSTOM_METRICS.set(mCustom[1], rows)
+              send(json({ version: now() }))
+            } catch {
+              send(json({ error: { code: 'invalid_json', message: '请求格式无效' } }, 400))
+            }
+          })
+          return
+        }
+        const mRouteProbe = url.match(/^\/api\/v1\/nodes\/(n_\w+)\/route-probe$/)
+        if (mRouteProbe && req.method === 'POST') {
+          return send(json({ command_id: 'c_mock' + randomUUID().slice(0, 8), queued: false }))
+        }
+        if (mRouteProbe && req.method === 'GET') {
+          return send(json({ data: mockRouteInfo }))
+        }
+        if (url === '/api/v1/system/dashboard-layout') {
+          if (req.method === 'GET') return send(json({ data: mockDashboardLayout.value }))
+          if (req.method === 'PUT') {
+            let raw = ''
+            req.on('data', (c) => { raw += c })
+            req.on('end', () => {
+              try {
+                const body = JSON.parse(raw || '{}')
+                if (Array.isArray(body.order)) mockDashboardLayout.value = body.order
+                send(json({ saved: true }))
+              } catch {
+                send(json({ error: { code: 'invalid_json', message: '请求格式无效' } }, 400))
+              }
+            })
+            return
+          }
+        }
         const mAlertOverrides = url.match(/^\/api\/v1\/nodes\/(n_\w+)\/alert-overrides$/)
         if (mAlertOverrides && req.method === 'GET') {
           const custom = mockNodeAlertOverrides.get(mAlertOverrides[1]) ?? { enabled: null, cpu_threshold_pct: null, mem_threshold_pct: null, disk_threshold_pct: null }

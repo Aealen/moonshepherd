@@ -37,6 +37,8 @@ func (e *E) Execute(ctx context.Context, cmdType string, payload json.RawMessage
 		return e.configApply(ctx, payload, timeoutS)
 	case protocol.CmdDockerOp:
 		return e.dockerOp(ctx, payload, timeoutS)
+	case protocol.CmdRouteProbe:
+		return e.routeProbe(ctx, payload, timeoutS)
 	case protocol.CmdAgentUpdate:
 		var p protocol.AgentUpdatePayload
 		if err := json.Unmarshal(payload, &p); err != nil {

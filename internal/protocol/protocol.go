@@ -66,6 +66,7 @@ const (
 	CmdConfigApply = "config.apply"
 	CmdDockerOp    = "docker.op"    // 容器生命周期白名单操作(P1 已实现)
 	CmdAgentUpdate = "agent.update" // P1
+	CmdRouteProbe  = "route.probe"  // 线路探测:tracepath 三网基准目标,stdout 回传面板解析
 )
 
 // 指令回执状态（command_result.status）。
@@ -111,6 +112,11 @@ type OSInfo struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
 	Arch    string `json:"arch"`
+	// 硬件/系统扩展信息(节点详情"硬件信息/系统信息"展示;老 Agent 缺省为空,面板按未知处理)
+	CPUModel string `json:"cpu_model,omitempty"`
+	CPUCores int    `json:"cpu_cores,omitempty"` // 物理核心数
+	Virt     string `json:"virt,omitempty"`      // 虚拟化类型(kvm/kvm(vmware)/docker/lxc/物理机...)
+	Kernel   string `json:"kernel,omitempty"`    // 内核版本(uname -r)
 }
 
 // RegisterAckPayload 面板回执：node_secret 唯一一次明文下发（TLS 保护下）。
@@ -131,6 +137,7 @@ type HelloPayload struct {
 	AgentVersion string   `json:"agent_version,omitempty"`
 	ProtoVersion string   `json:"proto_version,omitempty"`
 	Capabilities []string `json:"capabilities,omitempty"`
+	OS           *OSInfo  `json:"os,omitempty"` // 硬件/系统扩展信息(新版 Agent 携带;老 Agent 缺省)
 }
 
 // HelloAckPayload 面板回执，可捎带运行配置热更新。
@@ -168,15 +175,51 @@ func VerifyHelloSig(nodeSecret string, h HelloPayload) bool {
 
 // ---------- 心跳与上报（docs/04 §5.1/§5.2） ----------
 
+// NetIface 网卡与地址快照(心跳捎带;UP 且非回环,面板入库展示)。
+type NetIface struct {
+	Name  string   `json:"name"`
+	MAC   string   `json:"mac,omitempty"`
+	Addrs []string `json:"addrs"` // CIDR 形式,如 192.168.1.10/24
+}
+
 type HeartbeatPayload struct {
-	CPUPercent float64        `json:"cpu_percent,omitempty"`
-	CPUValid   bool           `json:"cpu_valid,omitempty"`
-	Mem        *MemSnapshot   `json:"mem,omitempty"`
-	Disk       *DiskSnapshot  `json:"disk,omitempty"`  // 旧版兼容:根文件系统
-	Disks      []DiskSnapshot `json:"disks,omitempty"` // 新版:所有可监控挂载点
-	Net        *NetSnapshot   `json:"net,omitempty"`
-	Load1      float64        `json:"load1,omitempty"`
-	UptimeS    int64          `json:"uptime_s,omitempty"`
+	CPUPercent float64             `json:"cpu_percent,omitempty"`
+	CPUValid   bool                `json:"cpu_valid,omitempty"`
+	Mem        *MemSnapshot        `json:"mem,omitempty"`
+	Disk       *DiskSnapshot       `json:"disk,omitempty"`  // 旧版兼容:根文件系统
+	Disks      []DiskSnapshot      `json:"disks,omitempty"` // 新版:所有可监控挂载点
+	Net        *NetSnapshot        `json:"net,omitempty"`
+	Load1      float64             `json:"load1,omitempty"`
+	UptimeS    int64               `json:"uptime_s,omitempty"`
+	Custom     []CustomMetricValue `json:"custom,omitempty"`   // 自定义指标(命令探测,随心跳捎带)
+	Interfaces []NetIface          `json:"interfaces,omitempty"` // 网卡与 IP 列表
+}
+
+// CustomMetricDef 面板下发的自定义指标定义(节点级,Agent 随心跳执行命令取值)。
+type CustomMetricDef struct {
+	Key     string `json:"key"`     // 节点内唯一标识(卡片排序/序列键)
+	Name    string `json:"name"`    // 展示名
+	Command string `json:"command"` // shell 命令,stdout 中首个数值即指标值
+	Unit    string `json:"unit,omitempty"`
+}
+
+// CustomMetricValue 心跳捎带的单条自定义指标值(命令失败/无数值时省略该条)。
+type CustomMetricValue struct {
+	Key   string  `json:"key"`
+	Value float64 `json:"value"`
+}
+
+// 自定义指标定义下行推送:连接建立时与配置变更时各推一次;Agent 内存保存,不落盘。
+const TypeCustomMetrics = "custom_metrics.defs"
+
+type CustomMetricsPayload struct {
+	Version int64             `json:"version"` // 定义聚合版本(配置最后更新时间)
+	Metrics []CustomMetricDef `json:"metrics"`
+}
+
+// RouteProbePayload 线路探测指令:对基准目标做路由追踪,stdout 原文回传由面板解析。
+type RouteProbePayload struct {
+	Targets []string `json:"targets"`
 }
 
 type MemSnapshot struct {

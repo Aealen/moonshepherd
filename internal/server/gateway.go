@@ -114,6 +114,7 @@ func (g *gateway) handleRegister(conn *websocket.Conn, env *protocol.Envelope) {
 		ID: nodeID, Name: name, Hostname: p.Hostname,
 		AgentVersion: p.AgentVersion, ProtoVersion: p.ProtoVersion,
 		OSName: p.OS.Name, OSVersion: p.OS.Version, OSArch: p.OS.Arch,
+		CPUModel: p.OS.CPUModel, CPUCores: p.OS.CPUCores, Virt: p.OS.Virt, Kernel: p.OS.Kernel,
 		Status: "online", Tags: []string{}, Capabilities: p.Capabilities,
 	}
 	if err := g.srv.st.CreateNode(ctx, node, enc); err != nil {
@@ -186,6 +187,10 @@ func (g *gateway) handleHello(conn *websocket.Conn, env *protocol.Envelope) {
 	if p.AgentVersion != "" || p.ProtoVersion != "" || len(p.Capabilities) > 0 {
 		_ = g.srv.st.RefreshNodeAgent(ctx, p.NodeID, p.AgentVersion, p.ProtoVersion, p.Capabilities)
 	}
+	// hello 携带硬件/系统信息(新版 Agent):CPU 型号/物理核/虚拟化/内核
+	if p.OS != nil && (p.OS.CPUModel != "" || p.OS.CPUCores > 0 || p.OS.Virt != "" || p.OS.Kernel != "") {
+		_ = g.srv.st.RefreshNodeSystemInfo(ctx, p.NodeID, p.OS.CPUModel, p.OS.CPUCores, p.OS.Virt, p.OS.Kernel)
+	}
 	cfg := cfgWithVersion()
 	ack := &protocol.Envelope{ID: newMsgID(), Type: protocol.TypeHelloAck, TS: time.Now().Unix(),
 		Payload: protocol.HelloAckPayload{ServerTime: time.Now().Unix(), Config: cfg}}
@@ -242,6 +247,18 @@ func (g *gateway) enterSteady(conn *websocket.Conn, nodeID string, cfg protocol.
 			if g.srv.hub.sendTo(nodeID, commandEnvelope(cmd)) {
 				_ = g.srv.st.MarkCommandSent(ctx, cmd.ID)
 			}
+		}
+	}
+
+	// 推送自定义指标定义(连接建立必推,Agent 内存保存;配置变更时另有增量推)
+	if defs, derr := g.srv.st.EnabledCustomMetrics(ctx, nodeID); derr == nil && len(defs) > 0 {
+		if ver, verr := g.srv.st.CustomMetricsVersion(ctx, nodeID); verr == nil {
+			ms := make([]protocol.CustomMetricDef, 0, len(defs))
+			for _, d := range defs {
+				ms = append(ms, protocol.CustomMetricDef{Key: d.Key, Name: d.Name, Command: d.Command, Unit: d.Unit})
+			}
+			g.srv.hub.sendTo(nodeID, &protocol.Envelope{ID: newMsgID(), Type: protocol.TypeCustomMetrics,
+				TS: time.Now().Unix(), Payload: protocol.CustomMetricsPayload{Version: ver, Metrics: ms}})
 		}
 	}
 
@@ -358,9 +375,27 @@ func (g *gateway) onHeartbeat(ctx context.Context, nodeID string, env *protocol.
 		disks = append(disks, store.AlertDiskMetric{Path: d.Path, UsedGB: d.UsedGB, TotalGB: d.TotalGB,
 			UsedBytes: d.UsedBytes, TotalBytes: d.TotalBytes})
 	}
-	_, _ = g.srv.st.InsertMetricWithDisks(ctx, m, disks, store.AlertMetricValidity{
+	mid, _ := g.srv.st.InsertMetricWithDisks(ctx, m, disks, store.AlertMetricValidity{
 		CPUValid: p.CPUValid || p.CPUPercent > 0, MemValid: p.Mem != nil, DiskValid: p.Disk != nil || len(p.Disks) > 0,
 	})
+	// 自定义指标值入库(与 metrics 行关联,随保留策略级联清理)
+	if len(p.Custom) > 0 && mid > 0 {
+		vals := make(map[string]float64, len(p.Custom))
+		for _, cv := range p.Custom {
+			if cv.Key != "" {
+				vals[cv.Key] = cv.Value
+			}
+		}
+		_ = g.srv.st.InsertMetricCustomValues(ctx, mid, vals)
+	}
+	// 网卡与地址列表落库(协议类型 → store 类型转换)
+	if len(p.Interfaces) > 0 {
+		ifaces := make([]store.NetIface, 0, len(p.Interfaces))
+		for _, f := range p.Interfaces {
+			ifaces = append(ifaces, store.NetIface{Name: f.Name, MAC: f.MAC, Addrs: f.Addrs})
+		}
+		_ = g.srv.st.UpdateNodeIfaces(ctx, nodeID, ifaces)
+	}
 	// The watcher only drains durable samples and never sends SMTP in the WSS read loop.
 	select {
 	case g.srv.alertWake <- struct{}{}:
@@ -428,6 +463,20 @@ func (g *gateway) onCommandResult(ctx context.Context, nodeID string, env *proto
 				_ = g.srv.st.MarkVersionFailed(ctx, cp.VersionID, cmd.ID, applyRes)
 			}
 		}
+	}
+	// route.probe 结果解析入库(跳点提取 + ASN 判定;失败也推事件供前端提示)
+	if err == nil && cmd.Type == protocol.CmdRouteProbe {
+		if status == "success" && p.Stdout != "" {
+			if res, perr := buildRouteProbeResult(ctx, g.srv, nodeID, p.Stdout); perr == nil {
+				if serr := g.srv.st.PutRouteProbeResult(ctx, res); serr == nil {
+					g.srv.hub.publish("route.updated", nodeID, map[string]any{
+						"lines": res.Lines, "probed_at": res.ProbedAt})
+				}
+			} else {
+				slog.Warn("线路探测结果解析失败", "node", nodeID, "err", perr)
+			}
+		}
+		g.srv.hub.publish("route.updated", nodeID, map[string]any{"done": true, "ok": status == "success"})
 	}
 	g.srv.hub.publish("command.status", nodeID, map[string]string{"command_id": p.CommandID, "status": status})
 }

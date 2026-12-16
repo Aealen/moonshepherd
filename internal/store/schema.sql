@@ -19,6 +19,11 @@ CREATE TABLE IF NOT EXISTS nodes (
     os_name        TEXT NOT NULL DEFAULT '',
     os_version     TEXT NOT NULL DEFAULT '',
     os_arch        TEXT NOT NULL DEFAULT '',
+    cpu_model      TEXT NOT NULL DEFAULT '',  -- CPU 型号(hello OSInfo 扩展)
+    cpu_cores      INTEGER NOT NULL DEFAULT 0,-- 物理核心数
+    virt           TEXT NOT NULL DEFAULT '',  -- 虚拟化类型(kvm/docker/lxc/物理机...)
+    kernel_version TEXT NOT NULL DEFAULT '',  -- 内核版本
+    net_ifaces     TEXT NOT NULL DEFAULT '[]', -- 网卡与地址列表 JSON(心跳刷新)
     hostname       TEXT NOT NULL DEFAULT '',
     status         TEXT NOT NULL DEFAULT 'offline', -- online/offline/pending→注册成功即 online
     enabled        INTEGER NOT NULL DEFAULT 1,
@@ -185,6 +190,54 @@ CREATE TABLE IF NOT EXISTS metric_disks (
     PRIMARY KEY (metric_id, path)
 );
 CREATE INDEX IF NOT EXISTS idx_metric_disks_path ON metric_disks (path);
+
+-- 自定义指标定义(节点级命令探测:Agent 随心跳执行命令,stdout 首个数值即指标值)。
+CREATE TABLE IF NOT EXISTS node_custom_metrics (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id    TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    command    TEXT NOT NULL,
+    unit       TEXT NOT NULL DEFAULT '',
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (node_id, key)
+);
+
+-- 自定义指标历史序列(与 metrics 行关联,随保留策略级联清理)。
+CREATE TABLE IF NOT EXISTS metric_custom (
+    metric_id INTEGER NOT NULL REFERENCES metrics (id) ON DELETE CASCADE,
+    key       TEXT NOT NULL,
+    value     REAL NOT NULL,
+    PRIMARY KEY (metric_id, key)
+);
+CREATE INDEX IF NOT EXISTS idx_metric_custom_key ON metric_custom (key);
+
+-- 线路探测结果(每次探测整体覆盖;hops 为各目标逐跳明细)。
+CREATE TABLE IF NOT EXISTS node_routes (
+    node_id   TEXT PRIMARY KEY,
+    lines     TEXT NOT NULL DEFAULT '[]', -- 判定出的线路标签数组 JSON
+    hops      TEXT NOT NULL DEFAULT '[]', -- 各目标逐跳明细 JSON
+    raw       TEXT NOT NULL DEFAULT '',   -- tracepath 原文(排障用)
+    probed_at INTEGER NOT NULL DEFAULT 0
+);
+
+-- 面板级 KV 偏好(概览卡片顺序等,JSON 值)。
+CREATE TABLE IF NOT EXISTS panel_kv (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+-- IP→ASN 判定缓存(在线查询一次,永久复用;面板侧线路探测用)。
+CREATE TABLE IF NOT EXISTS ip_asn_cache (
+    ip         TEXT PRIMARY KEY,
+    asn        INTEGER NOT NULL DEFAULT 0,
+    org        TEXT NOT NULL DEFAULT '',
+    source     TEXT NOT NULL DEFAULT '', -- rule=内置规则表 / cymru=DNS 查询
+    queried_at INTEGER NOT NULL DEFAULT 0
+);
 
 -- 新版心跳的指标有效性；旧行没有关联记录时由读取方按未知处理。
 CREATE TABLE IF NOT EXISTS metric_alert_validity (

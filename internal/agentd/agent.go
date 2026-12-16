@@ -56,6 +56,10 @@ type Agent struct {
 	idemMu    sync.Mutex
 	idem      map[string]protocol.CommandResultPayload
 	idemOrder []string
+
+	// 自定义指标定义(面板经 WSS 下行推送,连接建立与配置变更各一次;内存保存不落盘)
+	customMu   sync.Mutex
+	customDefs []protocol.CustomMetricDef
 }
 
 // New 创建 Agent。
@@ -227,6 +231,7 @@ func (a *Agent) runOnce(ctx context.Context, creds *credentials) (int, error) {
 	// hello：HMAC 挑战（docs/04 §2.3）;顺带上报版本与能力,换二进制重连即刷新面板节点表
 	nonce := randHex(16)
 	ts := time.Now().Unix()
+	os := osInfo()
 	hello := &protocol.Envelope{ID: newID(), Type: protocol.TypeHello, TS: ts,
 		Payload: protocol.HelloPayload{
 			NodeID: creds.NodeID, TS: ts, Nonce: nonce,
@@ -234,6 +239,7 @@ func (a *Agent) runOnce(ctx context.Context, creds *credentials) (int, error) {
 			AgentVersion: version.Version, ProtoVersion: protocol.ProtoVersion,
 			Capabilities: append(probe.Available(), protocol.CapPty, protocol.CapDocker,
 				"supervisor:"+executor.DetectSupervisor()),
+			OS: &os,
 		}}
 	if err := conn.WriteJSON(hello); err != nil {
 		conn.Close()
@@ -363,6 +369,9 @@ func (a *Agent) send(env *protocol.Envelope) {
 // sendHeartbeat 采集本机快照并上报；字段缺失时省略（docs/04 §5.1）。
 func (a *Agent) sendHeartbeat() {
 	p := collectHeartbeat()
+	if vals := a.collectCustomMetrics(); len(vals) > 0 {
+		p.Custom = vals
+	}
 	a.send(&protocol.Envelope{ID: newID(), Type: protocol.TypeHeartbeat, TS: time.Now().Unix(), Payload: p})
 }
 
@@ -436,6 +445,13 @@ func (a *Agent) handleEnvelope(ctx context.Context, env protocol.Envelope) {
 			if st := a.lgm.get(p.StreamID); st != nil {
 				st.stop("user_close")
 			}
+		}
+	case protocol.TypeCustomMetrics:
+		if p, ok := parseSessionPayload[protocol.CustomMetricsPayload](env); ok {
+			a.customMu.Lock()
+			a.customDefs = p.Metrics
+			a.customMu.Unlock()
+			slog.Info("自定义指标定义已更新", "count", len(p.Metrics), "version", p.Version)
 		}
 	case protocol.TypeError:
 		slog.Warn("面板错误消息", "envelope", env.ID)
@@ -549,7 +565,9 @@ func osInfo() protocol.OSInfo {
 	} else if runtime.GOOS != "linux" {
 		name = runtime.GOOS
 	}
-	return protocol.OSInfo{Name: name, Version: ver, Arch: runtime.GOARCH}
+	cpuModel, cores, virt := hwProbe()
+	return protocol.OSInfo{Name: name, Version: ver, Arch: runtime.GOARCH,
+		CPUModel: cpuModel, CPUCores: cores, Virt: virt, Kernel: kernelRelease()}
 }
 
 func randHex(n int) string {

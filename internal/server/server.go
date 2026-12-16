@@ -210,6 +210,13 @@ func (s *Server) buildRouter() http.Handler {
 			auth.Post("/nodes/{id}/probe", s.handleProbeNode)
 			auth.Post("/nodes/{id}/update", s.handleUpdateAgent)
 			auth.Get("/nodes/{id}/apps", s.handleNodeApps)
+			auth.Get("/nodes/{id}/metrics/history", s.handleMetricHistory)
+			auth.Get("/nodes/{id}/custom-metrics", s.handleGetCustomMetrics)
+			auth.Put("/nodes/{id}/custom-metrics", s.handlePutCustomMetrics)
+			auth.Post("/nodes/{id}/route-probe", s.handleStartRouteProbe)
+			auth.Get("/nodes/{id}/route-probe", s.handleGetRouteProbe)
+			auth.Get("/system/dashboard-layout", s.handleGetDashboardLayout)
+			auth.Put("/system/dashboard-layout", s.handlePutDashboardLayout)
 
 			auth.Post("/nodes/{id}/commands", s.handleCreateCommand)
 			auth.Post("/nodes/{id}/sessions", s.handleOpenTerminal)
