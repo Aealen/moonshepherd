@@ -235,7 +235,7 @@ func (a *Agent) runOnce(ctx context.Context, creds *credentials) (int, error) {
 	hello := &protocol.Envelope{ID: newID(), Type: protocol.TypeHello, TS: ts,
 		Payload: protocol.HelloPayload{
 			NodeID: creds.NodeID, TS: ts, Nonce: nonce,
-			Sig: protocol.HelloSig(creds.NodeSecret, creds.NodeID, ts, nonce),
+			Sig:          protocol.HelloSig(creds.NodeSecret, creds.NodeID, ts, nonce),
 			AgentVersion: version.Version, ProtoVersion: protocol.ProtoVersion,
 			Capabilities: append(probe.Available(), protocol.CapPty, protocol.CapDocker,
 				"supervisor:"+executor.DetectSupervisor()),
@@ -530,7 +530,7 @@ func (a *Agent) executeCommand(ctx context.Context, cp protocol.CommandPayload) 
 		cp.TimeoutS = 120
 	}
 	payload, _ := json.Marshal(cp.Payload)
-	res := a.exec.Execute(ctx, cp.Type, payload, cp.TimeoutS, a.send)
+	res := a.exec.Execute(ctx, cp.CommandID, cp.Type, payload, cp.TimeoutS, a.send)
 	res.Reply.CommandID = cp.CommandID
 
 	a.idemMu.Lock()

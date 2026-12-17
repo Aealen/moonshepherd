@@ -195,7 +195,7 @@ func (s *Server) buildRouter() http.Handler {
 			auth.Get("/nodes/{id}/sessions", s.handleListTerminalSessions)
 
 			auth.Get("/nodes", s.handleListNodes)
-			auth.Get("/metrics/net-series", s.handleNetSeries)
+			auth.Get("/metrics/latest", s.handleMetricsLatest)
 			auth.Post("/nodes/registration-tokens", s.handleCreateToken)
 			auth.Get("/nodes/registration-tokens", s.handleListTokens)
 			auth.Delete("/nodes/registration-tokens/{id}", s.handleRevokeToken)
@@ -234,6 +234,10 @@ func (s *Server) buildRouter() http.Handler {
 			auth.Post("/nodes/{id}/configs", s.handleCreateConfig)
 
 			auth.Get("/commands", s.handleListCommands)
+			auth.Get("/commands/batches", s.handleListBatches)
+			auth.Get("/commands/history-commands", s.handleHistoryCommands)
+			auth.Get("/command-favorites", s.handleGetFavorites)
+			auth.Put("/command-favorites", s.handlePutFavorites)
 			auth.Post("/commands/batch", s.handleCreateCommandBatch)
 			auth.Get("/commands/batch/{id}/stats", s.handleBatchStats)
 			auth.Get("/commands/{id}", s.handleGetCommand)

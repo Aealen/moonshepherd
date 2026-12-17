@@ -3,6 +3,7 @@ package executor
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -24,13 +25,14 @@ type Result struct {
 }
 
 // Execute 分发执行；payload 为指令的 payload JSON。
-func (e *E) Execute(ctx context.Context, cmdType string, payload json.RawMessage, timeoutS int, sender func(*protocol.Envelope)) Result {
+// commandID 用于 exec 过程流(stream_chunk 需要标识归属指令),其余类型忽略。
+func (e *E) Execute(ctx context.Context, commandID string, cmdType string, payload json.RawMessage, timeoutS int, sender func(*protocol.Envelope)) Result {
 	if timeoutS <= 0 {
 		timeoutS = 120
 	}
 	switch cmdType {
 	case protocol.CmdExec:
-		return e.exec(ctx, payload, timeoutS)
+		return e.exec(ctx, commandID, payload, timeoutS, sender)
 	case protocol.CmdProbe:
 		return e.probe(ctx, payload, sender)
 	case protocol.CmdConfigApply:
@@ -54,8 +56,9 @@ func (e *E) Execute(ctx context.Context, cmdType string, payload json.RawMessage
 	}
 }
 
-// exec 执行 shell 命令：/bin/sh -c，输出截断（docs/04 §5.3）。
-func (e *E) exec(ctx context.Context, payload json.RawMessage, timeoutS int) Result {
+// exec 执行 shell 命令：/bin/sh -c；stdout 经管道流式回传(stream_chunk,过程预览),
+// 完整 stdout/stderr 仍收集进回执(docs/04 §5.3)。
+func (e *E) exec(ctx context.Context, commandID string, payload json.RawMessage, timeoutS int, sender func(*protocol.Envelope)) Result {
 	var p protocol.ExecPayload
 	if err := json.Unmarshal(payload, &p); err != nil || p.Cmd == "" {
 		return fail(payload, "exec payload 非法：缺少 cmd")
@@ -63,11 +66,47 @@ func (e *E) exec(ctx context.Context, payload json.RawMessage, timeoutS int) Res
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutS)*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", p.Cmd)
-	var stdout, stderr limitBuf
-	cmd.Stdout = &stdout
+	pipeReader, err := cmd.StdoutPipe()
+	if err != nil {
+		return fail(payload, "创建 stdout 管道失败: "+err.Error())
+	}
+	var stderr limitBuf
 	cmd.Stderr = &stderr
 	SetSysProcAttr(cmd)
-	err := cmd.Run()
+	var stdout limitBuf
+	seq := int64(0)
+	streamDone := make(chan struct{})
+	if err := cmd.Start(); err != nil {
+		return fail(payload, "启动失败: "+err.Error())
+	}
+	// 读协程:chunk 转发(过程流) + 完整收集(回执);进程退出后管道关,Read 返回 EOF 自然收尾
+	go func() {
+		defer close(streamDone)
+		buf := make([]byte, 8*1024)
+		for {
+			n, rerr := pipeReader.Read(buf)
+			if n > 0 {
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				stdout.Write(chunk)
+				if sender != nil {
+					seq++
+					sender(&protocol.Envelope{ID: newID(), Type: protocol.TypeStreamChunk, TS: time.Now().Unix(),
+						Payload: protocol.ExecStreamPayload{CommandID: commandID, Seq: seq,
+							Data: base64.StdEncoding.EncodeToString(chunk)}})
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+	}()
+	err = cmd.Wait()
+	<-streamDone // 管道残余读尽后再统计回执,防截断竞态
+	if sender != nil {
+		sender(&protocol.Envelope{ID: newID(), Type: protocol.TypeStreamChunk, TS: time.Now().Unix(),
+			Payload: protocol.ExecStreamPayload{CommandID: commandID, Seq: seq + 1, Done: true}})
+	}
 	res := protocol.CommandResultPayload{Status: protocol.ResultSuccess, Stdout: stdout.String(), Stderr: stderr.String(), Truncated: stdout.truncated || stderr.truncated}
 	if ctx.Err() == context.DeadlineExceeded {
 		res.Status = protocol.ResultFailed

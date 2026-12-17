@@ -27,7 +27,7 @@ const (
 	TypeCommand       = "command"
 	TypeCommandResult = "command_result"
 	TypeError         = "error"
-	// P1 预留
+	// P1 预留 → 已启用:exec 流式回显(stdout 增量,过程预览;最终回执仍含完整 stdout)
 	TypeStreamChunk = "stream_chunk"
 	TypeStreamStop  = "stream_stop"
 	// 交互式终端会话（方案 B：Web 终端，docs/04 §7）
@@ -215,6 +215,16 @@ const TypeCustomMetrics = "custom_metrics.defs"
 type CustomMetricsPayload struct {
 	Version int64             `json:"version"` // 定义聚合版本(配置最后更新时间)
 	Metrics []CustomMetricDef `json:"metrics"`
+}
+
+// ExecStreamPayload exec 过程流:stdout 增量(Agent → 面板,events 转推浏览器)。
+// 仅过程预览;指令结束仍发完整回执(stdout/stderr/exit code),两者互不替代。
+// Data 为 base64;Done=true 的空 Data 块为结束哨兵(进程退出、管道读尽)。
+type ExecStreamPayload struct {
+	CommandID string `json:"command_id"`
+	Seq       int64  `json:"seq"`
+	Data      string `json:"data,omitempty"`
+	Done      bool   `json:"done,omitempty"`
 }
 
 // RouteProbePayload 线路探测指令:对基准目标做路由追踪,stdout 原文回传由面板解析。

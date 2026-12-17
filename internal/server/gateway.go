@@ -303,6 +303,12 @@ func (g *gateway) enterSteady(conn *websocket.Conn, nodeID string, cfg protocol.
 			g.onReport(ctx, nodeID, env)
 		case protocol.TypeCommandResult:
 			g.onCommandResult(ctx, nodeID, env)
+		case protocol.TypeStreamChunk:
+			// exec 过程流:原样转推 events(command.stream),浏览器按 command_id 追加;
+			// 不落库,最终 stdout 以回执为准
+			if p, ok := parseEnv[protocol.ExecStreamPayload](env); ok {
+				g.srv.hub.publish("command.stream", nodeID, p)
+			}
 		case protocol.TypeSessionOpenAck:
 			if p, ok := parseEnv[protocol.SessionOpenAckPayload](env); ok {
 				g.srv.terms.OnOpenAck(p)

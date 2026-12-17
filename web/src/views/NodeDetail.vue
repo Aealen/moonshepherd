@@ -238,6 +238,33 @@ type MetricHistoryData = {
   disks: { path: string; points: HistPoint[] }[]
   custom: { key: string; name: string; unit?: string; points: HistPoint[] }[]
 }
+// —— 启发式建议(规则版):按本节点最新指标生成命令 chips,点击跳工作台预填(不自动执行) ——
+const suggestChips = computed(() => {
+  if (!metric.value || !hasLiveMetric.value) return [] as { label: string; cmd: string }[]
+  const chips: { label: string; cmd: string }[] = []
+  const m = metric.value
+  const diskOver = m.disks?.length
+    ? m.disks.some((d) => (d.total_gb ?? 0) > 0 && d.used_gb / d.total_gb > 0.85)
+    : (m.disk_total > 0 && m.disk_used / m.disk_total > 0.85)
+  if (diskOver) {
+    chips.push({ label: '磁盘吃紧 → 看挂载点', cmd: 'df -h' }, { label: '找大文件', cmd: 'du -sh /* 2>/dev/null | sort -rh | head -10' })
+  }
+  if (m.cpu > 85) {
+    chips.push({ label: 'CPU 高 → 按占用排进程', cmd: 'ps aux --sort=-%cpu | head -15' })
+  }
+  if (m.mem_total > 0 && m.mem_used / m.mem_total > 0.85) {
+    chips.push({ label: '内存吃紧 → 用量', cmd: 'free -m' }, { label: '按内存排进程', cmd: 'ps aux --sort=-%mem | head -10' })
+  }
+  if (m.load1 > Math.max(2, (node.value?.cpu_cores ?? 2) * 1.5)) {
+    chips.push({ label: '负载高 → 排队情况', cmd: 'uptime' })
+  }
+  return chips.slice(0, 4)
+})
+
+function gotoWorkbench(cmd: string) {
+  router.push({ path: '/commands', query: { node: nodeId, cmd } })
+}
+
 const WINDOW_OPTS = [
   { v: '1h', label: '1小时' },
   { v: '6h', label: '6小时' },
@@ -836,6 +863,14 @@ function adoptCandidate(c: ConfCandidate) {
           </div>
           <!-- TransitionGroup:拖拽实时重排时其他卡片 FLIP 平滑滑动(.metric-card-anim-move);
                外层 div 仅为拿 gridRef(TransitionGroup ref 是组件实例非 DOM) -->
+          <!-- 启发式建议:负载异常时的命令快捷入口 -->
+          <div v-if="suggestChips.length" style="margin-bottom:10px">
+            <span class="muted" style="font-size:12px; margin-right:8px">负载建议</span>
+            <n-space :size="6" style="display:inline-flex">
+              <n-tag v-for="s in suggestChips" :key="s.cmd" size="small" :bordered="false" type="warning"
+                style="cursor:pointer" @click="gotoWorkbench(s.cmd)">{{ s.label }}</n-tag>
+            </n-space>
+          </div>
           <div ref="gridRef" @dragover="onGridDragOver">
             <TransitionGroup tag="div" name="metric-card-anim" class="metric-grid">
               <!-- 把手负责拖拽排序,卡体点击打开详情大图 -->

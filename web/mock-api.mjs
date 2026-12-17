@@ -95,27 +95,42 @@ const apps = [
 // 面板版本(模拟自更新后翻转)
 let mockPanelVersion = 'main-d70fa47'
 const cmdTypes = ['exec', 'docker.op', 'probe', 'config.apply']
+// 批次仿真:两条历史批次(部分 exec 指令带 parent_id),供批次审计/对比视图演示
+const mockBatches = [
+  { id: 'b_mock01', cmd: 'df -h /', offset: 2 },
+  { id: 'b_mock02', cmd: 'uptime && free -m', offset: 6 },
+]
 const commands = Array.from({ length: 14 }, (_, i) => {
   const n = nodes[i % 2]
   const type = cmdTypes[i % 4]
   const statuses = ['success', 'success', 'success', 'failed', 'running', 'pending', 'lost']
   const status = statuses[i % 7]
+  const batch = mockBatches.find((b) => i === b.offset || i === b.offset + 1 || i === b.offset + 2)
   return {
     command_id: `c_mock${String(i).padStart(4, '0')}`,
     node_id: n.id, node_name: n.name,
     type, status,
-    payload: type === 'exec' ? { cmd: ['df -h /', 'docker ps --format "{{.Names}}"', 'uptime && free -m', 'tail -n 50 /var/log/syslog'][i % 4] }
+    parent_id: batch?.id,
+    payload: type === 'exec' ? { cmd: batch?.cmd ?? ['df -h /', 'docker ps --format "{{.Names}}"', 'uptime && free -m', 'tail -n 50 /var/log/syslog'][i % 4] }
       : type === 'docker.op' ? { op: ['restart', 'logs', 'pull', 'stop'][i % 4], container: apps[i % 3].app_name, tail_lines: 200 }
       : type === 'probe' ? { probe_names: [] }
       : { app_type: 'nginx', target_path: '/etc/nginx/conf.d/mock.conf' },
     timeout_s: 120,
     created_at: now() - i * 620,
+    stdout: type === 'exec' && status === 'success' ? `Filesystem  Size  Used Avail Use%\n/dev/sda1   500G  210G  269G  42%\n(模拟输出 ${i})` : undefined,
     result: status === 'success' ? { status: 'success', exit_code: 0, stdout: `total 4.0K\ndrwxr-xr-x 1 root root 4096 Oct 26 23:00 .\n(模拟输出 ${i})` }
       : status === 'failed' ? { status: 'failed', exit_code: 1, stderr: 'exit status 1: no such container', error: '执行失败' }
       : undefined,
     created_by: 'admin',
   }
 })
+
+// 历史命令回填 + 收藏(mock 内存态)
+const mockHistoryCmds = [
+  'df -h /', 'docker ps --format "{{.Names}}"', 'uptime && free -m',
+  'journalctl -u moon --since "1 hour ago" | tail -50', 'du -sh /mnt/data/* | sort -rh | head -10',
+]
+let mockFavs = ['df -h /', 'docker ps --format "{{.Names}}"']
 
 const auditLogs = Array.from({ length: 22 }, (_, i) => ({
   id: 100 - i, user_id: 1, username: 'admin',
@@ -281,10 +296,51 @@ export function mockPlugin() {
         if (url === '/api/v1/commands') {
           const fNode = q.get('node_id')
           const fParent = q.get('parent')
+          const fKeyword = q.get('keyword')
+          const fSince = Number(q.get('since') ?? 0)
           let list = commands
           if (fParent) list = list.filter((c) => c.parent_id === fParent)
           else if (fNode) list = list.filter((c) => c.node_id === fNode)
+          if (fKeyword) list = list.filter((c) => JSON.stringify(c.payload ?? {}).includes(fKeyword))
+          if (fSince) list = list.filter((c) => c.created_at >= fSince)
           return send(page(list, Number(q.get('page') ?? 1), Number(q.get('page_size') ?? 20)))
+        }
+        // 批次审计聚合列表
+        if (url === '/api/v1/commands/batches' && req.method === 'GET') {
+          const groups = new Map()
+          for (const c of commands) {
+            if (!c.parent_id) continue
+            const g = groups.get(c.parent_id) ?? { batch_id: c.parent_id, type: c.type, cmd: '', total: 0, success: 0, failed: 0, running: 0, created_by: c.created_by, created_at: c.created_at }
+            if (c.type === 'exec' && !g.cmd) g.cmd = c.payload?.cmd ?? ''
+            g.total++
+            if (c.status === 'success') g.success++
+            else if (['failed', 'lost', 'expired'].includes(c.status)) g.failed++
+            else if (['pending', 'sent', 'running'].includes(c.status)) g.running++
+            groups.set(c.parent_id, g)
+          }
+          const list = [...groups.values()].sort((a, b) => b.created_at - a.created_at)
+          return send(page(list, Number(q.get('page') ?? 1), Number(q.get('page_size') ?? 15), list.length))
+        }
+        // 历史命令回填
+        if (url === '/api/v1/commands/history-commands' && req.method === 'GET') {
+          return send(json({ data: mockHistoryCmds }))
+        }
+        // 收藏
+        if (url === '/api/v1/command-favorites') {
+          if (req.method === 'GET') return send(json({ data: mockFavs }))
+          if (req.method === 'PUT') {
+            let raw = ''
+            req.on('data', (c) => { raw += c })
+            req.on('end', () => {
+              try {
+                mockFavs = JSON.parse(raw || '{}').data ?? []
+                send(json({ saved: true }))
+              } catch {
+                send(json({ error: { code: 'invalid_json', message: '请求格式无效' } }, 400))
+              }
+            })
+            return
+          }
         }
         // 批量下发:在线节点造 running 子指令(8s 后模拟执行完成),离线跳过
         if (url === '/api/v1/commands/batch' && req.method === 'POST') {
@@ -312,7 +368,10 @@ export function mockPlugin() {
               created.push({ command_id: cmd.command_id, node_id: id, status: cmd.status })
             }
             setTimeout(() => {
-              for (const c of commands) if (c.parent_id === batchID) { c.status = 'success'; c.exit_code = 0 }
+              for (const c of commands) if (c.parent_id === batchID) {
+                c.status = 'success'; c.exit_code = 0
+                c.stdout = 'Filesystem  Size  Used Avail Use%\n/dev/sda1   500G  210G  269G  42%\n(模拟批量执行输出)'
+              }
             }, 8000)
             return send(json({ batch_id: batchID, created, skipped }))
           })
@@ -329,6 +388,20 @@ export function mockPlugin() {
         if (mCmdRetry && req.method === 'POST') return send(json({ command_id: 'c_mock' + randomUUID().slice(0, 8) }))
 
         if (url === '/api/v1/audit-logs') return send(page(auditLogs, Number(q.get('page') ?? 1), Number(q.get('page_size') ?? 20)))
+        // 牧群资源热点:每节点最新快照
+        if (url === '/api/v1/metrics/latest' && req.method === 'GET') {
+          const data = nodes.map((n, i) => ({
+            node_id: n.id, ts: now(),
+            cpu: [16, 52, 9][i % 3],
+            mem_pct: [63, 71, 38][i % 3],
+            disks: [
+              { path: '/', pct: [42, 61, 55][i % 3] },
+              { path: i % 3 === 0 ? '/mnt/data' : '/data', pct: [88, 74, 31][i % 3] },
+            ],
+            load1: [0.8, 1.6, 0.3][i % 3],
+          }))
+          return send(json({ data }))
+        }
         if (url === '/api/v1/system/info') return send(json({ panel_version: mockPanelVersion, go_version: 'go1.27', os: 'windows', arch: 'amd64', data_dir: './data-dev', node_count: nodes.length, online_count: 2, app_count: apps.length, uptime_s: now() - start }))
         if (url === '/api/v1/system/access-security' && req.method === 'GET') {
           const secure = req.socket?.encrypted === true
