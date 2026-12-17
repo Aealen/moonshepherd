@@ -40,6 +40,7 @@ func collectHeartbeat() protocol.HeartbeatPayload {
 	}
 	p.Net = netSnapshot()
 	p.UptimeS = uptime()
+	p.Interfaces = collectNetIfaces()
 	return p
 }
 

@@ -48,6 +48,12 @@ export interface Page<T> {
   total: number
 }
 
+export interface NetIfaceUI {
+  name: string
+  mac?: string
+  addrs: string[]
+}
+
 export interface Node {
   id: string
   name: string
@@ -57,6 +63,11 @@ export interface Node {
   os_name: string
   os_version: string
   os_arch: string
+  cpu_model: string
+  cpu_cores: number
+  virt: string
+  kernel_version: string
+  net_ifaces: NetIfaceUI[]
   status: string
   enabled: boolean
   last_seen: number
@@ -84,6 +95,7 @@ export interface Metric {
   net_rx: number
   net_tx: number
   load1: number
+  uptime_s?: number // 运行秒数(心跳快照;REST latest 首次可能缺省)
 }
 
 export interface AppRow {

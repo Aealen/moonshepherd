@@ -2,10 +2,12 @@ package executor
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/aealen/moonshepherd/internal/protocol"
@@ -43,7 +45,7 @@ func TestConfigApplyValidateFailRollsBack(t *testing.T) {
 	payload, _ := json.Marshal(protocol.ConfigApplyPayload{
 		AppType: "nginx", TargetPath: target, Content: "# 坏配置", VersionID: 1,
 	})
-	res := e.Execute(context.Background(), protocol.CmdConfigApply, payload, 30, nil)
+	res := e.Execute(context.Background(), "test-cmd", protocol.CmdConfigApply, payload, 30, nil)
 
 	if res.Reply.Status != protocol.ResultFailed {
 		t.Fatalf("校验失败应回 failed，实得 %s", res.Reply.Status)
@@ -82,7 +84,7 @@ func TestConfigApplySuccess(t *testing.T) {
 	payload, _ := json.Marshal(protocol.ConfigApplyPayload{
 		AppType: "nginx", TargetPath: target, Content: "# 新配置", VersionID: 1,
 	})
-	res := e.Execute(context.Background(), protocol.CmdConfigApply, payload, 30, nil)
+	res := e.Execute(context.Background(), "test-cmd", protocol.CmdConfigApply, payload, 30, nil)
 	if res.Reply.Status != protocol.ResultSuccess {
 		t.Fatalf("应 success，实得 %s（stages=%+v）", res.Reply.Status, res.Reply.Stages)
 	}
@@ -103,7 +105,7 @@ func TestConfigApplySuccess(t *testing.T) {
 func TestConfigApplyRejectsUnknownApp(t *testing.T) {
 	e := &E{}
 	payload, _ := json.Marshal(protocol.ConfigApplyPayload{AppType: "apache", TargetPath: "/tmp/x", Content: "x"})
-	res := e.Execute(context.Background(), protocol.CmdConfigApply, payload, 30, nil)
+	res := e.Execute(context.Background(), "test-cmd", protocol.CmdConfigApply, payload, 30, nil)
 	if res.Reply.Status != protocol.ResultFailed || res.Reply.Error == "" {
 		t.Fatalf("未知 app_type 应拒绝: %+v", res.Reply)
 	}
@@ -117,7 +119,7 @@ func TestExecOutputTruncation(t *testing.T) {
 	e := &E{}
 	// 生成 2MiB 输出
 	payload, _ := json.Marshal(protocol.ExecPayload{Cmd: "head -c 2097152 /dev/zero | tr '\\0' 'x'"})
-	res := e.Execute(context.Background(), protocol.CmdExec, payload, 30, nil)
+	res := e.Execute(context.Background(), "test-cmd", protocol.CmdExec, payload, 30, nil)
 	if !res.Reply.Truncated {
 		t.Fatal("超限输出应标记 truncated")
 	}
@@ -129,4 +131,47 @@ func TestExecOutputTruncation(t *testing.T) {
 func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b
+}
+
+// exec 过程流:chunks(base64)拼接 == 回执完整 stdout;末块为 Done 哨兵。
+func TestExecStreamChunks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("exec 依赖 /bin/sh，跳过 Windows")
+	}
+	e := &E{}
+	payload, _ := json.Marshal(protocol.ExecPayload{Cmd: "printf 'line1\nline2\nline3\n'"})
+	var mu sync.Mutex
+	var chunks []protocol.ExecStreamPayload
+	sender := func(env *protocol.Envelope) {
+		if p, ok := env.Payload.(protocol.ExecStreamPayload); ok {
+			mu.Lock()
+			chunks = append(chunks, p)
+			mu.Unlock()
+		}
+	}
+	res := e.Execute(context.Background(), "c_stream", protocol.CmdExec, payload, 30, sender)
+	if res.Reply.Status != protocol.ResultSuccess {
+		t.Fatalf("exec failed: %+v", res.Reply)
+	}
+	if len(chunks) == 0 {
+		t.Fatal("expect stream chunks")
+	}
+	joined := ""
+	for _, c := range chunks {
+		if c.CommandID != "c_stream" {
+			t.Fatalf("chunk command_id = %q", c.CommandID)
+		}
+		dec, err := base64.StdEncoding.DecodeString(c.Data)
+		if err != nil {
+			t.Fatalf("chunk base64: %v", err)
+		}
+		joined += string(dec)
+	}
+	last := chunks[len(chunks)-1]
+	if !last.Done || last.Data != "" {
+		t.Fatalf("末块应为 Done 哨兵: %+v", last)
+	}
+	if joined != res.Reply.Stdout {
+		t.Fatalf("chunks 拼接(%q) != 回执 stdout(%q)", joined, res.Reply.Stdout)
+	}
 }

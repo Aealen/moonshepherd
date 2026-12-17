@@ -75,7 +75,7 @@ function renderIcon(icon: any) {
 // 主菜单:高频操作置顶;管理类(审计/MCP/系统)沉到侧边栏底部
 const mainMenuOptions = computed<MenuOption[]>(() => [
   {
-    label: () => h(RouterLink, { to: '/nodes' }, { default: () => '节点' }),
+    label: () => h(RouterLink, { to: '/nodes' }, { default: () => '节点列表' }),
     key: 'nodes', icon: renderIcon(ServerOutline),
   },
   {

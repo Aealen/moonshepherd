@@ -9,7 +9,7 @@ import {
 import { api, fmtAgo, fmtTime, type Node, type Page, type RegistrationToken } from '../api'
 import { onEvent } from '../api/ws'
 import { copyText } from '../utils/clipboard'
-import NetSeriesCard from '../components/NetSeriesCard.vue'
+import ResourceHotspotsCard from '../components/ResourceHotspotsCard.vue'
 
 const router = useRouter()
 const message = useMessage()
@@ -351,7 +351,7 @@ function reloadSoon() {
       <n-button type="primary" size="small" class="glow-hover" @click="openTokenModal">＋ 纳管新节点</n-button>
     </div>
 
-    <net-series-card />
+    <resource-hotspots-card />
 
     <n-space style="margin-bottom:14px" align="center">
       <n-select

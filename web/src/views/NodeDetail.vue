@@ -3,7 +3,8 @@ import { computed, h, onActivated, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NCard, NTabs, NTabPane, NTag, NSpace, NButton, NDataTable, NDescriptions, NDescriptionsItem,
-  NProgress, NEmpty, NModal, NInput, NInputNumber, NSelect, NSwitch, useMessage, type DataTableColumns,
+  NEmpty, NModal, NInput, NInputNumber, NSelect, NSwitch, NRadioGroup, NRadioButton, NSpin,
+  useMessage, type DataTableColumns,
 } from 'naive-ui'
 import { api, fmtAgo, fmtTime, type AlertThresholdKey, type NodeAlertOverrides, type AppRow, type Command, type ConfigTarget, type Metric, type Node } from '../api'
 import { onEvent } from '../api/ws'
@@ -11,6 +12,8 @@ import { useTerminalStore } from '../stores/terminals'
 import AppDetailDrawer from '../components/AppDetailDrawer.vue'
 import CommandDetailDrawer from '../components/CommandDetailDrawer.vue'
 import DockerOps from '../components/DockerOps.vue'
+import MetricSparkline from '../components/MetricSparkline.vue'
+import MetricDetailChart from '../components/MetricDetailChart.vue'
 import NodeTerminal from '../components/NodeTerminal.vue'
 import FileManager from '../components/FileManager.vue'
 
@@ -85,6 +88,9 @@ async function loadNode() {
     const data = await api.get<{ node: Node; latest_metric: Metric | null }>(`/nodes/${nodeId}`)
     node.value = data.node
     metric.value = data.latest_metric ? { ...data.latest_metric, disks: data.latest_metric.disks ?? [] } : null
+    if (data.latest_metric?.uptime_s && data.latest_metric.uptime_s > 0) {
+      uptimeS.value = data.latest_metric.uptime_s
+    }
   } catch (e: any) { message.error(e.message) }
 }
 
@@ -111,11 +117,56 @@ async function probeNow() {
   } catch (e: any) { message.error(e.message) }
 }
 
+// 心跳快照里的运行秒数(老 Agent 缺省 → null 显示 —)
+const uptimeS = ref<number | null>(null)
+
+// —— 网卡展示:信息卡只显示选中网卡的 IP;全部网卡沉到手风琴,点行选中(偏好存 localStorage) ——
+const showIfaces = ref(false)
+const selIfaceName = ref('')
+const IFACE_KEY = `herd.iface.${nodeId}`
+
+const selectedIface = computed(() => {
+  const list = node.value?.net_ifaces ?? []
+  return list.find((f) => f.name === selIfaceName.value) ?? list[0] ?? null
+})
+
+// 主展示地址:优先 IPv4(不含 ':' 的 CIDR),无则第一个
+function primaryAddr(f: { addrs: string[] } | null): string {
+  if (!f?.addrs?.length) return '—'
+  return f.addrs.find((a) => !a.includes(':')) ?? f.addrs[0]
+}
+
+function selectIface(name: string) {
+  selIfaceName.value = name
+  try { localStorage.setItem(IFACE_KEY, name) } catch { /* 隐私模式等场景静默 */ }
+}
+
+// 恢复上次的选中(网卡不存在时 computed 自动回退第一块)
+try {
+  const saved = localStorage.getItem(IFACE_KEY)
+  if (saved) selIfaceName.value = saved
+} catch { /* localStorage 不可用时忽略 */ }
+
+// 运行时间人性化:5 天 1 小时 26 分钟
+function fmtUptime(s: number | null): string {
+  if (s === null || s <= 0) return '—'
+  const d = Math.floor(s / 86400)
+  const h = Math.floor((s % 86400) / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const parts: string[] = []
+  if (d) parts.push(`${d} 天`)
+  if (h) parts.push(`${h} 小时`)
+  parts.push(`${m} 分钟`)
+  return parts.join(' ')
+}
+
 // 实时：心跳快照直达概览卡片
 let off: (() => void) | null = null
 onMounted(() => {
   consumePendingTab()
   loadNode(); loadApps(); loadCommands(); loadConfigs(); loadAlertOverrides()
+  loadHistory(); loadCustomDefs(); loadRoute(); loadLayout()
+  histTimer = setInterval(loadHistory, 60000) // 趋势曲线 60s 兜底刷新,实时当前值走 WSS
   off = onEvent((ev) => {
     if (ev.node_id !== nodeId) return
     if (ev.topic === 'node.snapshot' && tab.value === 'overview') {
@@ -132,14 +183,22 @@ onMounted(() => {
           net_rx: p.net?.rx_kb_s ?? 0, net_tx: p.net?.tx_kb_s ?? 0,
           load1: p.load1 ?? 0,
         }
+        if (typeof p.uptime_s === 'number' && p.uptime_s > 0) uptimeS.value = p.uptime_s
     } else if (ev.topic === 'report.updated') {
       loadApps()
     } else if (ev.topic === 'command.status') {
       loadCommands()
+    } else if (ev.topic === 'route.updated') {
+      // 探测完成事件(route.probe 指令终态):结束 loading 并拉取最新结果
+      if (ev.payload?.done) finishProbe(); else loadRoute()
     }
   })
 })
-onUnmounted(() => off?.())
+onUnmounted(() => {
+  off?.()
+  if (histTimer) clearInterval(histTimer)
+  clearTimeout(probeTimer)
+})
 
 // KeepAlive 激活回来:拉一次节点状态(在线/离线可能已变化);心跳/应用/指令
 // 靠事件订阅增量刷新——保活期间订阅一直在线,数据本就是新的。
@@ -166,6 +225,366 @@ const diskMetrics = computed(() => {
 // 首条心跳未到时(全 0)不渲染进度条,避免 NaN%
 const hasLiveMetric = computed(() =>
   !!metric.value && (metric.value.mem_total > 0 || metric.value.disk_total > 0 || metric.value.cpu > 0))
+
+// —— 资源趋势(历史折线,概览卡) ——
+type HistPoint = { ts: number; v: number }
+type MetricHistoryData = {
+  window: string
+  bucket: number
+  cpu: HistPoint[]
+  mem: HistPoint[]
+  load1: HistPoint[]
+  net: { ts: number; rx: number; tx: number }[]
+  disks: { path: string; points: HistPoint[] }[]
+  custom: { key: string; name: string; unit?: string; points: HistPoint[] }[]
+}
+// —— 启发式建议(规则版):按本节点最新指标生成命令 chips,点击跳工作台预填(不自动执行) ——
+const suggestChips = computed(() => {
+  if (!metric.value || !hasLiveMetric.value) return [] as { label: string; cmd: string }[]
+  const chips: { label: string; cmd: string }[] = []
+  const m = metric.value
+  const diskOver = m.disks?.length
+    ? m.disks.some((d) => (d.total_gb ?? 0) > 0 && d.used_gb / d.total_gb > 0.85)
+    : (m.disk_total > 0 && m.disk_used / m.disk_total > 0.85)
+  if (diskOver) {
+    chips.push({ label: '磁盘吃紧 → 看挂载点', cmd: 'df -h' }, { label: '找大文件', cmd: 'du -sh /* 2>/dev/null | sort -rh | head -10' })
+  }
+  if (m.cpu > 85) {
+    chips.push({ label: 'CPU 高 → 按占用排进程', cmd: 'ps aux --sort=-%cpu | head -15' })
+  }
+  if (m.mem_total > 0 && m.mem_used / m.mem_total > 0.85) {
+    chips.push({ label: '内存吃紧 → 用量', cmd: 'free -m' }, { label: '按内存排进程', cmd: 'ps aux --sort=-%mem | head -10' })
+  }
+  if (m.load1 > Math.max(2, (node.value?.cpu_cores ?? 2) * 1.5)) {
+    chips.push({ label: '负载高 → 排队情况', cmd: 'uptime' })
+  }
+  return chips.slice(0, 4)
+})
+
+function gotoWorkbench(cmd: string) {
+  router.push({ path: '/commands', query: { node: nodeId, cmd } })
+}
+
+const WINDOW_OPTS = [
+  { v: '1h', label: '1小时' },
+  { v: '6h', label: '6小时' },
+  { v: '24h', label: '24小时' },
+  { v: '7d', label: '7天' },
+]
+const histWindow = ref('1h')
+const history = ref<MetricHistoryData | null>(null)
+let histTimer: ReturnType<typeof setInterval> | undefined
+
+async function loadHistory() {
+  try {
+    history.value = await api.get<MetricHistoryData>(`/nodes/${nodeId}/metrics/history?window=${histWindow.value}`)
+  } catch { /* 趋势非关键路径,静默(实时当前值仍由 WSS 心跳驱动) */ }
+}
+
+// 各挂载点磁盘的历史序列;无该 path 的历史时返回 null(卡内显示占位)
+function diskPoints(path: string): HistPoint[] | null {
+  return history.value?.disks.find((d) => d.path === path)?.points ?? null
+}
+
+// 当前值大字按旧进度条阈值变色(CPU 85/60,内存与磁盘 90/75)
+function nowColor(pct: number | null, err: number, warn: number): string {
+  if (pct === null) return 'var(--text-1)'
+  return pct > err ? 'var(--rose)' : pct > warn ? 'var(--gold)' : 'var(--text-1)'
+}
+
+// —— 自定义指标(节点级命令探测;命令/脚本双模式,command 含换行即脚本,sh -c 天然支持多行) ——
+type CustomMetricDefUI = { key: string; name: string; command: string; unit: string; enabled: boolean; mode?: 'cmd' | 'script' }
+const customDefs = ref<CustomMetricDefUI[]>([])
+const showCustomEditor = ref(false)
+const editorRows = ref<CustomMetricDefUI[]>([])
+const savingDefs = ref(false)
+const CUSTOM_MAX = 16
+
+// 编辑器行附加字段 → 保存 payload(剥离 mode)
+function toPayloadRows(rows: CustomMetricDefUI[]) {
+  return rows.filter((r) => r.key.trim() && r.name.trim() && r.command.trim())
+    .map(({ key, name, command, unit, enabled }) => ({ key, name, command, unit, enabled }))
+}
+
+async function loadCustomDefs() {
+  try {
+    const d = await api.get<{ data: CustomMetricDefUI[] }>(`/nodes/${nodeId}/custom-metrics`)
+    customDefs.value = d.data ?? []
+  } catch { /* 非关键路径静默 */ }
+}
+
+function openCustomEditor() {
+  editorRows.value = customDefs.value.map((d) => ({
+    ...d, mode: d.command.includes('\n') ? 'script' : 'cmd',
+  }))
+  if (editorRows.value.length === 0) {
+    editorRows.value.push({ key: '', name: '', command: '', unit: '', enabled: true, mode: 'cmd' })
+  }
+  showCustomEditor.value = true
+}
+
+function addEditorRow() {
+  editorRows.value.push({ key: '', name: '', command: '', unit: '', enabled: true, mode: 'cmd' })
+}
+
+// 模式切换:命令→脚本原样带入;脚本→命令把多行折叠为 && 串联
+function switchRowMode(row: CustomMetricDefUI, mode: 'cmd' | 'script') {
+  if (mode === 'cmd' && row.command.includes('\n')) {
+    row.command = row.command.split('\n').map((s) => s.trim()).filter(Boolean).join(' && ')
+  }
+  row.mode = mode
+}
+
+// 脚本编辑弹窗
+const scriptEditIdx = ref(-1)
+const scriptDraft = ref('')
+function openScriptEditor(idx: number) {
+  scriptEditIdx.value = idx
+  scriptDraft.value = editorRows.value[idx].command || '#!/bin/sh\n'
+}
+function saveScriptEditor() {
+  if (scriptEditIdx.value >= 0 && scriptEditIdx.value < editorRows.value.length) {
+    editorRows.value[scriptEditIdx.value].command = scriptDraft.value
+  }
+  scriptEditIdx.value = -1
+}
+
+// 脚本编辑窗关闭(遮罩/ESC):未点确定则丢弃草稿
+function onScriptModalToggle(v: boolean) {
+  if (!v) scriptEditIdx.value = -1
+}
+
+function scriptSummary(row: CustomMetricDefUI): string {
+  if (!row.command) return '未编写'
+  const lines = row.command.split('\n').filter((s) => s.trim())
+  return lines.length <= 1 ? lines[0] : `${lines[0]} …(${lines.length} 行)`
+}
+
+async function saveCustomDefs() {
+  const rows = toPayloadRows(editorRows.value)
+  savingDefs.value = true
+  try {
+    await api.put(`/nodes/${nodeId}/custom-metrics`, { metrics: rows })
+    message.success('自定义指标已保存,在线 Agent 将在下个心跳周期生效')
+    showCustomEditor.value = false
+    await loadCustomDefs()
+    await loadHistory()
+  } catch (e: any) { message.error(e.message) }
+  finally { savingDefs.value = false }
+}
+
+// —— 网络线路探测 ——
+type RouteHopUI = { ip: string; asn: number; org?: string; line?: string; is_dns?: boolean }
+type RouteTargetUI = { target: string; hops: RouteHopUI[]; line?: string }
+const routeInfo = ref<{ lines: string[]; targets: RouteTargetUI[]; probed_at: number } | null>(null)
+const probing = ref(false)
+const showRouteDetail = ref(false)
+let probeTimer: ReturnType<typeof setTimeout> | undefined
+
+async function loadRoute() {
+  try {
+    const d = await api.get<{ data: typeof routeInfo.value }>(`/nodes/${nodeId}/route-probe`)
+    routeInfo.value = d.data ?? null
+  } catch { /* 非关键路径静默 */ }
+}
+
+function startRouteProbe() {
+  if (probing.value) return
+  probing.value = true
+  api.post(`/nodes/${nodeId}/route-probe`, {}).then(() => {
+    message.success('线路探测已下发,通常 20-60 秒返回(节点离线时排队等待上线)')
+    clearTimeout(probeTimer)
+    probeTimer = setTimeout(() => { probing.value = false }, 170000)
+  }).catch((e: any) => { message.error(e.message); probing.value = false })
+}
+
+function finishProbe() {
+  clearTimeout(probeTimer)
+  probing.value = false
+  loadRoute()
+}
+
+// —— 概览卡片顺序(拖拽,面板级偏好) ——
+const cardOrder = ref<string[] | null>(null)
+
+async function loadLayout() {
+  try {
+    const d = await api.get<{ data: string[] | null }>('/system/dashboard-layout')
+    cardOrder.value = d.data
+  } catch { /* 非关键路径静默 */ }
+}
+
+// 自定义卡配色(与内置四色错开的调色板循环)
+const customPalette = ['#7aa2f7', '#63d3a6', '#e3c47f', '#ef9d93', '#b48ead']
+
+type MetricCardUI = {
+  key: string
+  title: string
+  color: string
+  nowText: string
+  nowColor?: string
+  points: { ts: number; v: number }[] | null
+  format?: (v: number) => string
+  sub?: string
+}
+
+function fmtRateKBps(v: number): string {
+  return v >= 1024 ? `${(v / 1024).toFixed(1)} MB/s` : `${v.toFixed(0)} KB/s`
+}
+
+// 全部卡片配置驱动渲染(内置 + 各磁盘 + 网速 + 自定义),顺序由 cardOrder 决定
+const allCards = computed<MetricCardUI[]>(() => {
+  const cards: MetricCardUI[] = [
+    {
+      key: 'cpu', title: 'CPU', color: '#eef1f5',
+      nowText: metric.value ? Math.round(metric.value.cpu) + '%' : '—',
+      nowColor: nowColor(metric.value ? Math.round(metric.value.cpu) : null, 85, 60),
+      points: history.value?.cpu ?? null,
+    },
+    {
+      key: 'mem', title: '内存', color: '#63d3a6',
+      nowText: memPct.value !== null ? memPct.value + '%' : '—',
+      nowColor: nowColor(memPct.value, 90, 75),
+      points: history.value?.mem ?? null,
+      sub: metric.value ? `${metric.value.mem_used} / ${metric.value.mem_total} MB` : undefined,
+    },
+    {
+      key: 'load', title: '负载', color: '#ef9d93',
+      nowText: metric.value ? metric.value.load1.toFixed(2) : '—',
+      points: history.value?.load1 ?? null,
+      format: (v: number) => v.toFixed(2),
+      sub: 'load1 · 1 分钟平均',
+    },
+    {
+      key: 'net', title: '网络', color: '#7aa2f7',
+      nowText: metric.value ? fmtRateKBps(metric.value.net_rx) : '—',
+      points: history.value?.net?.map((p) => ({ ts: p.ts, v: p.rx })) ?? null,
+      format: fmtRateKBps,
+      sub: metric.value ? `↑ ${fmtRateKBps(metric.value.net_tx)} 上行` : '下行速率折线',
+    },
+  ]
+  for (const disk of diskMetrics.value) {
+    cards.push({
+      key: `disk:${disk.path}`, title: `磁盘 ${disk.path}`, color: '#e3c47f',
+      nowText: diskPercentage(disk.used_gb, disk.total_gb) !== null ? diskPercentage(disk.used_gb, disk.total_gb) + '%' : '—',
+      nowColor: nowColor(diskPercentage(disk.used_gb, disk.total_gb), 90, 75),
+      points: diskPoints(disk.path),
+      sub: `${disk.used_gb} / ${disk.total_gb} GB`,
+    })
+  }
+  let ci = 0
+  for (const d of customDefs.value) {
+    if (!d.enabled) continue
+    const pts = history.value?.custom?.find((c) => c.key === d.key)?.points ?? null
+    const fmt = (v: number) => `${Number.isInteger(v) ? v : v.toFixed(1)}${d.unit ? ' ' + d.unit : ''}`
+    cards.push({
+      key: `custom:${d.key}`, title: d.name, color: customPalette[ci++ % customPalette.length],
+      nowText: pts?.length ? fmt(pts[pts.length - 1].v) : '—',
+      points: pts, format: fmt,
+      sub: d.unit ? `单位 ${d.unit}` : '自定义指标',
+    })
+  }
+  return cards
+})
+
+const sortedCards = computed<MetricCardUI[]>(() => {
+  const order = cardOrder.value
+  if (!order?.length) return allCards.value
+  const idx = new Map(order.map((k, i) => [k, i]))
+  return [...allCards.value].sort((a, b) => (idx.get(a.key) ?? 1e9) - (idx.get(b.key) ?? 1e9))
+})
+
+// 拖拽:拖动过程中实时重排(ghost 图置为 1px 透明像素,消除浏览器默认"幽灵框");
+// dragover 在容器上按鼠标坐标找最近卡片换位,dragend 统一保存最终顺序。
+const dragFrom = ref(-1)
+const gridRef = ref<HTMLElement | null>(null)
+const GHOST_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
+let ghostImg: HTMLImageElement | null = null
+
+function onDragStart(e: DragEvent, i: number) {
+  dragFrom.value = i
+  try {
+    if (!ghostImg) {
+      ghostImg = document.createElement('img')
+      ghostImg.src = GHOST_GIF
+      ghostImg.style.position = 'fixed'
+      ghostImg.style.top = '-100px'
+      ghostImg.style.opacity = '0'
+      document.body.appendChild(ghostImg)
+    }
+    e.dataTransfer?.setDragImage(ghostImg, 0, 0)
+    e.dataTransfer!.effectAllowed = 'move'
+  } catch { /* 隐藏失败退化为默认幽灵框 */ }
+}
+
+// dragover 持续触发:找与鼠标中心距离最近的卡片,若与当前源位置不同则实时换位
+function onGridDragOver(e: DragEvent) {
+  e.preventDefault()
+  const from = dragFrom.value
+  if (from < 0 || !gridRef.value) return
+  const els = gridRef.value.querySelectorAll('.metric-card')
+  if (!els.length) return
+  let best = 0
+  let bestD = Infinity
+  els.forEach((el, i) => {
+    const r = (el as HTMLElement).getBoundingClientRect()
+    const dx = e.clientX - (r.left + r.width / 2)
+    const dy = e.clientY - (r.top + r.height / 2)
+    const d = dx * dx + dy * dy
+    if (d < bestD) { bestD = d; best = i }
+  })
+  if (best === from) return
+  const keys = sortedCards.value.map((c) => c.key)
+  const [moved] = keys.splice(from, 1)
+  keys.splice(best, 0, moved)
+  cardOrder.value = keys
+  dragFrom.value = best // 源位置跟随卡片移动
+}
+
+function onDragEnd() {
+  if (dragFrom.value >= 0) {
+    api.put('/system/dashboard-layout', { order: sortedCards.value.map((c) => c.key) })
+      .catch(() => { /* 排序保存失败不阻塞,下次再存 */ })
+  }
+  dragFrom.value = -1
+}
+
+// —— 指标详情弹窗(点击卡片打开;时间窗口独立于卡片上的筛选) ——
+const detailCard = ref<MetricCardUI | null>(null)
+const showDetail = ref(false)
+const detailWindow = ref('24h')
+const detailPoints = ref<HistPoint[] | null>(null)
+const detailLoading = ref(false)
+
+async function openCardDetail(c: MetricCardUI) {
+  detailCard.value = c
+  showDetail.value = true
+  await loadDetailPoints()
+}
+
+async function loadDetailPoints() {
+  if (!detailCard.value) return
+  detailLoading.value = true
+  try {
+    const h = await api.get<MetricHistoryData>(`/nodes/${nodeId}/metrics/history?window=${detailWindow.value}`)
+    detailPoints.value = seriesByKey(h, detailCard.value.key)
+  } catch {
+    detailPoints.value = null // 详情非关键路径,失败显示空态
+  } finally {
+    detailLoading.value = false
+  }
+}
+
+// 按 key 从 history 响应提取对应序列(与 allCards 的 key 约定一致)
+function seriesByKey(h: MetricHistoryData, key: string): HistPoint[] | null {
+  if (key === 'cpu') return h.cpu
+  if (key === 'mem') return h.mem
+  if (key === 'load') return h.load1
+  if (key === 'net') return h.net?.map((p) => ({ ts: p.ts, v: p.rx })) ?? null
+  if (key.startsWith('disk:')) return h.disks.find((d) => d.path === key.slice(5))?.points ?? null
+  if (key.startsWith('custom:')) return h.custom?.find((c) => c.key === key.slice(7))?.points ?? null
+  return null
+}
 
 const appColumns: DataTableColumns<AppRow> = [
   { title: '应用', key: 'app_name', minWidth: 150, render: (r) => h('span', { style: 'font-weight:600' }, r.app_name) },
@@ -377,6 +796,35 @@ function adoptCandidate(c: ConfCandidate) {
             <n-descriptions-item label="主机名">{{ node.hostname }}</n-descriptions-item>
             <n-descriptions-item label="系统">{{ node.os_name }} {{ node.os_version }}</n-descriptions-item>
             <n-descriptions-item label="架构">{{ node.os_arch }}</n-descriptions-item>
+            <n-descriptions-item v-if="node.cpu_model" label="CPU" :span="3">
+              <span class="mono">{{ node.cpu_model }}</span>
+              <span v-if="node.cpu_cores" class="muted">（{{ node.cpu_cores }} 物理核）</span>
+            </n-descriptions-item>
+            <n-descriptions-item label="虚拟化">{{ node.virt || '—' }}</n-descriptions-item>
+            <n-descriptions-item label="内核版本"><span class="mono">{{ node.kernel_version || '—' }}</span></n-descriptions-item>
+            <n-descriptions-item label="运行时间">{{ fmtUptime(uptimeS) }}</n-descriptions-item>
+            <n-descriptions-item v-if="node.net_ifaces?.length" label="IP 地址" :span="3">
+              <div>
+                <span class="mono">{{ selectedIface ? `${selectedIface.name} ${primaryAddr(selectedIface)}` : '—' }}</span>
+                <n-button size="tiny" text type="primary" class="iface-toggle"
+                  :title="showIfaces ? '收起' : `全部网卡（${node.net_ifaces.length}）`"
+                  @click="showIfaces = !showIfaces">
+                  <span class="iface-toggle-arrow" :class="{ up: showIfaces }">▾</span>
+                </n-button>
+                <!-- 展开列表:嵌在 IP 格内,紧贴 IP 行下方;点行选中为展示来源 -->
+                <div v-if="showIfaces" class="iface-list">
+                  <div v-for="f in node.net_ifaces" :key="f.name" class="iface-row"
+                    :class="{ 'iface-selected': selectedIface?.name === f.name }" @click="selectIface(f.name)">
+                    <span class="iface-check">{{ selectedIface?.name === f.name ? '●' : '○' }}</span>
+                    <span class="mono iface-name">{{ f.name }}</span>
+                    <span class="mono muted" style="font-size:12px">{{ f.mac }}</span>
+                    <span class="iface-addr-group">
+                      <span v-for="a in f.addrs" :key="a" class="mono iface-addr">{{ a }}</span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </n-descriptions-item>
             <n-descriptions-item label="Agent 版本"><span class="mono">{{ node.agent_version }}</span></n-descriptions-item>
             <n-descriptions-item label="协议版本"><span class="mono">{{ node.proto_version }}</span></n-descriptions-item>
             <n-descriptions-item label="纳管时间">{{ fmtTime(node.created_at) }}</n-descriptions-item>
@@ -385,34 +833,62 @@ function adoptCandidate(c: ConfCandidate) {
                 <n-tag v-for="c in node.capabilities" :key="c" size="tiny" :bordered="false">{{ c }}</n-tag>
               </n-space>
             </n-descriptions-item>
+            <n-descriptions-item label="网络线路">
+              <n-space :size="4" align="center">
+                <template v-if="routeInfo?.lines?.length">
+                  <n-tag v-for="l in routeInfo.lines" :key="l" size="tiny" :bordered="false" type="info">{{ l }}</n-tag>
+                </template>
+                <span v-else class="muted" style="font-size:12px">未探测</span>
+                <n-button size="tiny" quaternary type="primary" :loading="probing" @click="startRouteProbe">
+                  {{ probing ? '探测中…' : '探测线路' }}
+                </n-button>
+                <n-button v-if="routeInfo" size="tiny" quaternary @click="showRouteDetail = true">明细</n-button>
+              </n-space>
+            </n-descriptions-item>
           </n-descriptions>
         </n-card>
 
-        <n-space :size="16" v-if="metric && hasLiveMetric">
-          <n-card title="CPU" size="small" style="width:260px">
-            <n-progress type="line" :percentage="Math.round(metric.cpu)" indicator-placement="inside"
-              :status="metric.cpu > 85 ? 'error' : metric.cpu > 60 ? 'warning' : 'success'" />
-          </n-card>
-          <n-card title="内存" size="small" style="width:260px">
-            <n-progress v-if="memPct !== null" type="line" :percentage="memPct" indicator-placement="inside"
-              :status="memPct > 90 ? 'error' : memPct > 75 ? 'warning' : 'success'" />
-            <div class="muted" style="margin-top:6px; font-size:12px">
-              {{ metric.mem_used }} / {{ metric.mem_total }} MB
+        <div v-if="history || (metric && hasLiveMetric)" class="metric-zone">
+          <div class="metric-bar">
+            <div class="metric-bar-title">
+              <span class="metric-bar-name">资源趋势</span>
+              <span class="muted">每 30s 采样</span>
             </div>
-          </n-card>
-          <n-card v-for="disk in diskMetrics" :key="disk.path" :title="`磁盘 ${disk.path}`" size="small" style="width:260px">
-            <n-progress v-if="diskPercentage(disk.used_gb, disk.total_gb) !== null" type="line"
-              :percentage="diskPercentage(disk.used_gb, disk.total_gb) ?? 0" indicator-placement="inside"
-              :status="(diskPercentage(disk.used_gb, disk.total_gb) ?? 0) > 90 ? 'error' : (diskPercentage(disk.used_gb, disk.total_gb) ?? 0) > 75 ? 'warning' : 'success'" />
-            <div class="muted" style="margin-top:6px; font-size:12px">
-              {{ disk.used_gb }} / {{ disk.total_gb }} GB
-            </div>
-          </n-card>
-          <n-card title="负载" size="small" style="width:180px">
-            <div style="font-size:26px; font-weight:700">{{ metric.load1.toFixed(2) }}</div>
-            <div class="muted" style="font-size:12px">load1（历史曲线 P1 提供）</div>
-          </n-card>
-        </n-space>
+            <n-space :size="10" align="center">
+              <n-button size="tiny" text type="primary" @click="openCustomEditor">+ 自定义指标</n-button>
+              <n-radio-group v-model:value="histWindow" size="small" @update:value="loadHistory">
+                <n-radio-button v-for="o in WINDOW_OPTS" :key="o.v" :value="o.v">{{ o.label }}</n-radio-button>
+              </n-radio-group>
+            </n-space>
+          </div>
+          <!-- TransitionGroup:拖拽实时重排时其他卡片 FLIP 平滑滑动(.metric-card-anim-move);
+               外层 div 仅为拿 gridRef(TransitionGroup ref 是组件实例非 DOM) -->
+          <!-- 启发式建议:负载异常时的命令快捷入口 -->
+          <div v-if="suggestChips.length" style="margin-bottom:10px">
+            <span class="muted" style="font-size:12px; margin-right:8px">负载建议</span>
+            <n-space :size="6" style="display:inline-flex">
+              <n-tag v-for="s in suggestChips" :key="s.cmd" size="small" :bordered="false" type="warning"
+                style="cursor:pointer" @click="gotoWorkbench(s.cmd)">{{ s.label }}</n-tag>
+            </n-space>
+          </div>
+          <div ref="gridRef" @dragover="onGridDragOver">
+            <TransitionGroup tag="div" name="metric-card-anim" class="metric-grid">
+              <!-- 把手负责拖拽排序,卡体点击打开详情大图 -->
+              <n-card v-for="(c, i) in sortedCards" :key="c.key" size="small" class="metric-card clickable"
+                :class="{ 'card-dragging': dragFrom === i }" @click="openCardDetail(c)">
+                <template #header>
+                  <span class="drag-grip" title="拖动调整顺序" draggable="true"
+                    @dragstart="onDragStart($event, i)" @dragend="onDragEnd">⠿</span>
+                  {{ c.title }}
+                </template>
+                <div class="metric-now" :style="c.nowColor ? { color: c.nowColor } : {}">{{ c.nowText }}</div>
+                <MetricSparkline v-if="c.points?.length" :points="c.points" :color="c.color" :format="c.format" />
+                <div v-else class="spark-none">暂无历史数据</div>
+                <div v-if="c.sub" class="muted metric-sub">{{ c.sub }}</div>
+              </n-card>
+            </TransitionGroup>
+          </div>
+        </div>
         <n-empty v-else description="暂无心跳快照(节点刚接入时需等约 30 秒第一条心跳)" style="margin:30px 0" />
       </n-tab-pane>
 
@@ -534,5 +1010,335 @@ function adoptCandidate(c: ConfCandidate) {
         </div>
       </div>
     </n-modal>
+
+    <!-- 自定义指标编辑(节点级命令探测;命令/脚本双模式) -->
+    <n-modal v-model:show="showCustomEditor" preset="card" title="自定义指标(命令探测)" style="width:900px">
+      <div class="muted" style="font-size:12px; margin-bottom:10px">
+        Agent 随 30s 心跳在节点本地执行,取 stdout 中<b>首个数值</b>作为指标值(单次超时 5 秒)。
+        可选「命令」(单行)或「脚本」(多行,点编辑窗编写)——在节点上执行,可 curl 任意厂商接口。
+        最多 {{ CUSTOM_MAX }} 条;新增后首个心跳生效(约 30s)。
+      </div>
+      <div v-for="(row, idx) in editorRows" :key="idx" class="cm-row">
+        <n-select v-model:value="row.mode" size="small" style="width:88px"
+          :options="[{ label: '命令', value: 'cmd' }, { label: '脚本', value: 'script' }]"
+          @update:value="(v) => switchRowMode(row, v)" />
+        <n-input v-model:value="row.name" placeholder="名称(如:剩余流量)" style="width:130px" :maxlength="32" />
+        <n-input v-model:value="row.key" placeholder="标识(如:traffic_left)" style="width:150px" :maxlength="64" />
+        <n-input v-if="row.mode !== 'script'" v-model:value="row.command" placeholder="shell 命令,输出首个数值" style="flex:1" :maxlength="512" />
+        <button v-else class="script-edit-btn" type="button" @click="openScriptEditor(idx)">
+          <span :class="{ 'script-empty': !row.command }">{{ scriptSummary(row) }}</span>
+          <span class="script-edit-tag">编辑脚本</span>
+        </button>
+        <n-input v-model:value="row.unit" placeholder="单位" style="width:70px" :maxlength="16" />
+        <n-button size="small" quaternary type="error" @click="editorRows.splice(idx, 1)">删</n-button>
+      </div>
+      <n-space style="margin-top:12px" :size="8">
+        <n-button size="small" dashed :disabled="editorRows.length >= CUSTOM_MAX" @click="addEditorRow">+ 添加指标</n-button>
+        <span class="muted" style="font-size:12px">{{ editorRows.length }} / {{ CUSTOM_MAX }}</span>
+      </n-space>
+      <template #footer>
+        <n-space justify="end" :size="8">
+          <n-button size="small" @click="showCustomEditor = false">取消</n-button>
+          <n-button size="small" type="primary" :loading="savingDefs" @click="saveCustomDefs">保存</n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <!-- 脚本编辑窗(多行 sh;Agent 以 sh -c 整体执行) -->
+    <n-modal :show="scriptEditIdx >= 0" preset="card" title="编辑探测脚本" style="width:680px"
+      @update:show="onScriptModalToggle">
+      <div class="muted" style="font-size:12px; margin-bottom:8px">
+        多行 sh 脚本,由 Agent 以 <code>sh -c</code> 整体执行;stdout 中<b>首个数值</b>即指标值(超时 5 秒)。
+      </div>
+      <n-input v-model:value="scriptDraft" type="textarea" :rows="12" :maxlength="4096"
+        placeholder="#!/bin/sh&#10;# 例如:查询厂商剩余流量&#10;curl -s &quot;https://api.example.com/v1/info?key=KEY&quot; | jq -r '.data_left'"
+        style="font-family: 'JetBrains Mono', Consolas, monospace; font-size:12.5px" />
+      <template #footer>
+        <n-space justify="end" :size="8">
+          <n-button size="small" @click="scriptEditIdx = -1">取消</n-button>
+          <n-button size="small" type="primary" @click="saveScriptEditor">确定</n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <!-- 线路探测逐跳明细 -->
+    <n-modal v-model:show="showRouteDetail" preset="card" title="线路探测明细(去程路由)" style="width:860px">
+      <div class="muted" style="font-size:12px; margin-bottom:10px">
+        判定口径:节点发出的去程路径,按特征骨干段/ASN 给出倾向性标注;逐跳明细供人工核验。
+        探测时间:{{ routeInfo ? fmtTime(routeInfo.probed_at) : '—' }}
+      </div>
+      <div v-for="t in routeInfo?.targets ?? []" :key="t.target" class="route-target">
+        <div class="route-target-head">
+          <span style="font-weight:600">{{ t.target }}</span>
+          <n-tag v-if="t.line" size="tiny" :bordered="false" type="info">{{ t.line }}</n-tag>
+        </div>
+        <div class="route-hops mono">
+          <div v-for="(h, hi) in t.hops ?? []" :key="hi" class="route-hop-row"
+            :class="{ 'route-hop-line': !!h.line, 'route-hop-dns': h.is_dns }">
+            <span class="route-hop-idx">{{ hi + 1 }}</span>
+            <span class="route-hop-ip">{{ h.ip || '*' }}</span>
+            <span v-if="h.asn" class="route-hop-asn">AS{{ h.asn }}</span>
+            <span v-if="h.line" class="route-hop-tag">{{ h.line }}</span>
+            <span v-if="h.is_dns" class="route-hop-tag">目标</span>
+          </div>
+        </div>
+      </div>
+    </n-modal>
+
+    <!-- 指标详情大图(点击资源卡打开;窗口独立于卡片筛选) -->
+    <n-modal v-model:show="showDetail" preset="card" :title="`${detailCard?.title ?? ''} · 趋势详情`" style="width:940px">
+      <div class="detail-head">
+        <div class="metric-now" :style="detailCard?.nowColor ? { color: detailCard.nowColor } : {}">{{ detailCard?.nowText }}</div>
+        <n-radio-group v-model:value="detailWindow" size="small" @update:value="loadDetailPoints">
+          <n-radio-button v-for="o in WINDOW_OPTS" :key="o.v" :value="o.v">{{ o.label }}</n-radio-button>
+        </n-radio-group>
+      </div>
+      <n-spin :show="detailLoading">
+        <div style="min-height:280px">
+          <MetricDetailChart v-if="detailPoints && detailPoints.length >= 2"
+            :points="detailPoints" :color="detailCard?.color" :format="detailCard?.format" />
+          <n-empty v-else-if="!detailLoading" description="该时间段暂无采样数据" style="padding:90px 0" />
+        </div>
+      </n-spin>
+      <div class="muted" style="font-size:12px; margin-top:8px">
+        每 30s 采样一次;悬停查看逐点读数;历史数据保留 7 天。
+      </div>
+    </n-modal>
   </div>
 </template>
+
+<style scoped>
+/* 概览资源趋势区:筛选行 + 拖拽排序指标卡(折线替代进度条) */
+.metric-zone {
+  margin-bottom: 4px;
+}
+.metric-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.metric-bar-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.metric-bar-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-1, #eef1f5);
+}
+.metric-grid {
+  /* 自适应网格:卡片按 minmax 伸缩等分铺满容器,行尾不留空白死角 */
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 16px;
+}
+/* TransitionGroup FLIP:拖拽重排时其他卡片平滑滑动;180ms 短时长保证跟手 */
+.metric-card-anim-move,
+.metric-card-anim-enter-active {
+  transition: transform 0.18s ease, opacity 0.18s ease;
+}
+.metric-card-anim-enter-from {
+  opacity: 0;
+  transform: scale(0.94);
+}
+.metric-card-anim-leave-active {
+  transition: opacity 0.15s ease;
+  /* grid 布局下 absolute 会让离场卡乱飘,仅渐隐即可;其余卡由 move 动画滑动补位 */
+}
+.metric-card-anim-leave-to {
+  opacity: 0;
+}
+.metric-card {
+  min-width: 0; /* grid 子项允许收缩,防长内容撑破列宽 */
+}
+.metric-card.clickable {
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+.metric-card.clickable:hover {
+  border-color: var(--line-strong, #2f343c);
+}
+/* 全部网卡展开列表(嵌在 IP 地址格内)+ 箭头开关 */
+.iface-list {
+  margin-top: 6px;
+}
+.iface-toggle {
+  margin-left: 10px;
+}
+.iface-toggle-arrow {
+  font-size: 12px;
+  display: inline-block;
+  transition: transform 0.15s ease;
+}
+.iface-toggle-arrow.up {
+  transform: rotate(180deg);
+}
+.iface-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.15s ease;
+  border-left: 2px solid transparent;
+}
+.iface-row:hover {
+  background: var(--bg-3, #1b1f25);
+}
+.iface-row.iface-selected {
+  background: var(--bg-3, #1b1f25);
+  border-left-color: var(--gold, #e3c47f);
+}
+.iface-check {
+  width: 14px;
+  text-align: center;
+  color: var(--gold, #e3c47f);
+  font-size: 11px;
+}
+.iface-name {
+  font-weight: 600;
+  color: var(--text-1, #eef1f5);
+  min-width: 90px;
+}
+.iface-addr-group {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.iface-addr {
+  font-size: 12.5px;
+  background: var(--bg-2, #15181d);
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+.detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 10px;
+}
+.detail-head .metric-now {
+  font-size: 30px;
+}
+.card-dragging {
+  opacity: 0.45;
+  outline: 1.5px dashed var(--accent, #a9b1bd);
+  outline-offset: -1.5px;
+}
+/* 拖拽把手 */
+.drag-grip {
+  cursor: grab;
+  opacity: 0.35;
+  margin-right: 6px;
+  font-size: 12px;
+  user-select: none;
+}
+.metric-card:active .drag-grip {
+  cursor: grabbing;
+}
+.metric-now {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.2;
+  margin-bottom: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.metric-sub {
+  margin-top: 6px;
+  font-size: 12px;
+}
+.spark-none {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 64px;
+  font-size: 12px;
+  opacity: 0.45;
+}
+/* 自定义指标编辑行 */
+.cm-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+/* 脚本模式:行内编辑入口(摘要 + 编辑标签) */
+.script-edit-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line, #23272e);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-2, #a4abb8);
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+  font-family: "JetBrains Mono", Consolas, monospace;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+.script-edit-btn:hover {
+  border-color: var(--line-strong, #2f343c);
+  color: var(--text-1, #eef1f5);
+}
+.script-edit-btn .script-empty {
+  opacity: 0.45;
+}
+.script-edit-btn .script-edit-tag {
+  flex-shrink: 0;
+  color: var(--gold, #e3c47f);
+  font-size: 11.5px;
+  font-family: inherit;
+}
+/* 线路明细 */
+.route-target {
+  margin-bottom: 16px;
+}
+.route-target-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.route-hop-row {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 2px 8px;
+  font-size: 12.5px;
+  border-radius: 4px;
+}
+.route-hop-row:nth-child(odd) {
+  background: var(--bg-2, #15181d);
+}
+.route-hop-idx {
+  width: 22px;
+  opacity: 0.5;
+  text-align: right;
+}
+.route-hop-ip {
+  min-width: 140px;
+}
+.route-hop-asn {
+  opacity: 0.7;
+}
+.route-hop-tag {
+  color: var(--gold, #e3c47f);
+  font-size: 11.5px;
+}
+.route-hop-line {
+  background: rgba(227, 196, 127, 0.08);
+}
+.route-hop-dns .route-hop-ip {
+  font-weight: 600;
+}
+</style>

@@ -13,22 +13,34 @@ import (
 	"time"
 )
 
+// NetIface 网卡与地址(节点详情展示;心跳刷新入库)。
+type NetIface struct {
+	Name  string   `json:"name"`
+	MAC   string   `json:"mac,omitempty"`
+	Addrs []string `json:"addrs"`
+}
+
 // Node 节点记录。
 type Node struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	Hostname     string   `json:"hostname"`
-	AgentVersion string   `json:"agent_version"`
-	ProtoVersion string   `json:"proto_version"`
-	OSName       string   `json:"os_name"`
-	OSVersion    string   `json:"os_version"`
-	OSArch       string   `json:"os_arch"`
-	Status       string   `json:"status"`
-	Enabled      bool     `json:"enabled"`
-	LastSeen     int64    `json:"last_seen"`
-	Tags         []string `json:"tags"`
-	Capabilities []string `json:"capabilities"`
-	CreatedAt    int64    `json:"created_at"`
+	ID           string      `json:"id"`
+	Name         string      `json:"name"`
+	Hostname     string      `json:"hostname"`
+	AgentVersion string      `json:"agent_version"`
+	ProtoVersion string      `json:"proto_version"`
+	OSName       string      `json:"os_name"`
+	OSVersion    string      `json:"os_version"`
+	OSArch       string      `json:"os_arch"`
+	CPUModel     string      `json:"cpu_model"`
+	CPUCores     int         `json:"cpu_cores"`
+	Virt         string      `json:"virt"`
+	Kernel       string      `json:"kernel_version"`
+	NetIfaces    []NetIface  `json:"net_ifaces"`
+	Status       string      `json:"status"`
+	Enabled      bool        `json:"enabled"`
+	LastSeen     int64       `json:"last_seen"`
+	Tags         []string    `json:"tags"`
+	Capabilities []string    `json:"capabilities"`
+	CreatedAt    int64       `json:"created_at"`
 }
 
 // NodeFilter 列表过滤。
@@ -76,16 +88,19 @@ func (s *Store) ListNodes(ctx context.Context, f NodeFilter, page, pageSize int)
 	return out, total, rows.Err()
 }
 
-const nodeCols = "SELECT id, name, hostname, agent_version, proto_version, os_name, os_version, os_arch, status, enabled, last_seen, tags, capabilities, created_at FROM nodes"
+const nodeCols = "SELECT id, name, hostname, agent_version, proto_version, os_name, os_version, os_arch, cpu_model, cpu_cores, virt, kernel_version, net_ifaces, status, enabled, last_seen, tags, capabilities, created_at FROM nodes"
 
 func scanNode(r *sql.Rows) (*Node, error) {
 	var n Node
-	var tags, caps string
-	if err := r.Scan(&n.ID, &n.Name, &n.Hostname, &n.AgentVersion, &n.ProtoVersion, &n.OSName, &n.OSVersion, &n.OSArch, &n.Status, &n.Enabled, &n.LastSeen, &tags, &caps, &n.CreatedAt); err != nil {
+	var tags, caps, ifaces string
+	if err := r.Scan(&n.ID, &n.Name, &n.Hostname, &n.AgentVersion, &n.ProtoVersion, &n.OSName, &n.OSVersion, &n.OSArch,
+		&n.CPUModel, &n.CPUCores, &n.Virt, &n.Kernel, &ifaces,
+		&n.Status, &n.Enabled, &n.LastSeen, &tags, &caps, &n.CreatedAt); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(tags), &n.Tags)
 	_ = json.Unmarshal([]byte(caps), &n.Capabilities)
+	_ = json.Unmarshal([]byte(ifaces), &n.NetIfaces)
 	return &n, nil
 }
 
@@ -101,12 +116,15 @@ func (s *Store) GetNode(ctx context.Context, id string) (*Node, error) {
 
 func scanRow(r *sql.Row) (*Node, error) {
 	var n Node
-	var tags, caps string
-	if err := r.Scan(&n.ID, &n.Name, &n.Hostname, &n.AgentVersion, &n.ProtoVersion, &n.OSName, &n.OSVersion, &n.OSArch, &n.Status, &n.Enabled, &n.LastSeen, &tags, &caps, &n.CreatedAt); err != nil {
+	var tags, caps, ifaces string
+	if err := r.Scan(&n.ID, &n.Name, &n.Hostname, &n.AgentVersion, &n.ProtoVersion, &n.OSName, &n.OSVersion, &n.OSArch,
+		&n.CPUModel, &n.CPUCores, &n.Virt, &n.Kernel, &ifaces,
+		&n.Status, &n.Enabled, &n.LastSeen, &tags, &caps, &n.CreatedAt); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(tags), &n.Tags)
 	_ = json.Unmarshal([]byte(caps), &n.Capabilities)
+	_ = json.Unmarshal([]byte(ifaces), &n.NetIfaces)
 	return &n, nil
 }
 
@@ -121,9 +139,10 @@ func (s *Store) CreateNode(ctx context.Context, n *Node, credentialEnc string) e
 	tags, _ := json.Marshal(n.Tags)
 	caps, _ := json.Marshal(n.Capabilities)
 	_, err := s.DB.ExecContext(ctx,
-		`INSERT INTO nodes (id, name, hostname, agent_version, proto_version, os_name, os_version, os_arch, status, enabled, last_seen, tags, capabilities, credential_enc, created_at)
-		 VALUES (?,?,?,?,?,?,?,?, 'online', 1, ?, ?, ?, ?, ?)`,
+		`INSERT INTO nodes (id, name, hostname, agent_version, proto_version, os_name, os_version, os_arch, cpu_model, cpu_cores, virt, kernel_version, status, enabled, last_seen, tags, capabilities, credential_enc, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'online', 1, ?, ?, ?, ?, ?)`,
 		n.ID, n.Name, n.Hostname, n.AgentVersion, n.ProtoVersion, n.OSName, n.OSVersion, n.OSArch,
+		n.CPUModel, n.CPUCores, n.Virt, n.Kernel,
 		now(), string(tags), string(caps), credentialEnc, now())
 	return err
 }
@@ -161,6 +180,45 @@ func (s *Store) RefreshNodeAgent(ctx context.Context, id string, agentVersion, p
 func (s *Store) TouchNode(ctx context.Context, id string) error {
 	_, err := s.DB.ExecContext(ctx, "UPDATE nodes SET last_seen = ?, status = 'online' WHERE id = ?", now(), id)
 	return err
+}
+
+// UpdateNodeIfaces 心跳捎带的网卡列表落库(整体覆盖;nil/空不写,老 Agent 保留原值)。
+func (s *Store) UpdateNodeIfaces(ctx context.Context, id string, ifaces []NetIface) error {
+	if len(ifaces) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(ifaces)
+	if err != nil {
+		return err
+	}
+	_, err = s.DB.ExecContext(ctx, "UPDATE nodes SET net_ifaces = ? WHERE id = ?", string(b), id)
+	return err
+}
+
+// RefreshNodeSystemInfo hello 携带的硬件/系统信息落库(CPU 型号/物理核/虚拟化/内核);
+// 空字段不覆盖,老 Agent 上报缺字段时保留库中原值。
+func (s *Store) RefreshNodeSystemInfo(ctx context.Context, id string, cpuModel string, cpuCores int, virt, kernel string) error {
+	if cpuModel != "" {
+		if _, err := s.DB.ExecContext(ctx, "UPDATE nodes SET cpu_model = ? WHERE id = ?", cpuModel, id); err != nil {
+			return err
+		}
+	}
+	if cpuCores > 0 {
+		if _, err := s.DB.ExecContext(ctx, "UPDATE nodes SET cpu_cores = ? WHERE id = ?", cpuCores, id); err != nil {
+			return err
+		}
+	}
+	if virt != "" {
+		if _, err := s.DB.ExecContext(ctx, "UPDATE nodes SET virt = ? WHERE id = ?", virt, id); err != nil {
+			return err
+		}
+	}
+	if kernel != "" {
+		if _, err := s.DB.ExecContext(ctx, "UPDATE nodes SET kernel_version = ? WHERE id = ?", kernel, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UpdateNodeMeta 更名/标签。

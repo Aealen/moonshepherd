@@ -195,7 +195,7 @@ func (s *Server) buildRouter() http.Handler {
 			auth.Get("/nodes/{id}/sessions", s.handleListTerminalSessions)
 
 			auth.Get("/nodes", s.handleListNodes)
-			auth.Get("/metrics/net-series", s.handleNetSeries)
+			auth.Get("/metrics/latest", s.handleMetricsLatest)
 			auth.Post("/nodes/registration-tokens", s.handleCreateToken)
 			auth.Get("/nodes/registration-tokens", s.handleListTokens)
 			auth.Delete("/nodes/registration-tokens/{id}", s.handleRevokeToken)
@@ -210,6 +210,13 @@ func (s *Server) buildRouter() http.Handler {
 			auth.Post("/nodes/{id}/probe", s.handleProbeNode)
 			auth.Post("/nodes/{id}/update", s.handleUpdateAgent)
 			auth.Get("/nodes/{id}/apps", s.handleNodeApps)
+			auth.Get("/nodes/{id}/metrics/history", s.handleMetricHistory)
+			auth.Get("/nodes/{id}/custom-metrics", s.handleGetCustomMetrics)
+			auth.Put("/nodes/{id}/custom-metrics", s.handlePutCustomMetrics)
+			auth.Post("/nodes/{id}/route-probe", s.handleStartRouteProbe)
+			auth.Get("/nodes/{id}/route-probe", s.handleGetRouteProbe)
+			auth.Get("/system/dashboard-layout", s.handleGetDashboardLayout)
+			auth.Put("/system/dashboard-layout", s.handlePutDashboardLayout)
 
 			auth.Post("/nodes/{id}/commands", s.handleCreateCommand)
 			auth.Post("/nodes/{id}/sessions", s.handleOpenTerminal)
@@ -227,6 +234,10 @@ func (s *Server) buildRouter() http.Handler {
 			auth.Post("/nodes/{id}/configs", s.handleCreateConfig)
 
 			auth.Get("/commands", s.handleListCommands)
+			auth.Get("/commands/batches", s.handleListBatches)
+			auth.Get("/commands/history-commands", s.handleHistoryCommands)
+			auth.Get("/command-favorites", s.handleGetFavorites)
+			auth.Put("/command-favorites", s.handlePutFavorites)
 			auth.Post("/commands/batch", s.handleCreateCommandBatch)
 			auth.Get("/commands/batch/{id}/stats", s.handleBatchStats)
 			auth.Get("/commands/{id}", s.handleGetCommand)

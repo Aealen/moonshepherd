@@ -65,6 +65,25 @@ func NormalizePlaintextCIDRs(in []string) ([]string, error) {
 	return out, nil
 }
 
+// GetPanelKV 读面板级 KV 偏好;未设置返回 ("", nil)。
+func (s *Store) GetPanelKV(ctx context.Context, key string) (string, error) {
+	var v string
+	err := s.DB.QueryRowContext(ctx, `SELECT value FROM panel_kv WHERE key = ?`, key).Scan(&v)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return v, err
+}
+
+// PutPanelKV 写面板级 KV 偏好。
+func (s *Store) PutPanelKV(ctx context.Context, key, value string) error {
+	_, err := s.DB.ExecContext(ctx, `
+		INSERT INTO panel_kv (key, value, updated_at) VALUES (?,?,?)
+		ON CONFLICT (key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+		key, value, now())
+	return err
+}
+
 // GetAccessSettings 读取访问设置；首次使用时写入默认值。
 func (s *Store) GetAccessSettings(ctx context.Context) (AccessSettings, error) {
 	if _, err := s.DB.ExecContext(ctx,

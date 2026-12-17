@@ -35,6 +35,9 @@ type CommandFilter struct {
 	ParentID string
 	Type     string
 	Status   string
+	Keyword  string // payload JSON 模糊(命令文本搜索)
+	Since    int64  // created_at >= (0 = 不限)
+	Until    int64  // created_at <= (0 = 不限)
 }
 
 // CreateCommand 新建指令（status=pending）。
@@ -107,6 +110,18 @@ func (s *Store) ListCommands(ctx context.Context, f CommandFilter, page, pageSiz
 		where = append(where, "status = ?")
 		args = append(args, f.Status)
 	}
+	if f.Keyword != "" {
+		where = append(where, "payload LIKE ?")
+		args = append(args, "%"+f.Keyword+"%")
+	}
+	if f.Since > 0 {
+		where = append(where, "created_at >= ?")
+		args = append(args, f.Since)
+	}
+	if f.Until > 0 {
+		where = append(where, "created_at <= ?")
+		args = append(args, f.Until)
+	}
 	w := strings.Join(where, " AND ")
 	var total int
 	if err := s.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM commands WHERE "+w, args...).Scan(&total); err != nil {
@@ -135,6 +150,80 @@ func (s *Store) ListCommands(ctx context.Context, f CommandFilter, page, pageSiz
 func (s *Store) UpdateCommandStatus(ctx context.Context, id, status string) error {
 	_, err := s.DB.ExecContext(ctx, "UPDATE commands SET status = ? WHERE id = ?", status, id)
 	return err
+}
+
+// CommandBatchSummary 批次审计聚合行(审计 Tab 的批次档案)。
+type CommandBatchSummary struct {
+	BatchID   string `json:"batch_id"`
+	Type      string `json:"type"`
+	Cmd       string `json:"cmd,omitempty"` // exec 的命令文本(审计摘要)
+	Total     int    `json:"total"`
+	Success   int    `json:"success"`
+	Failed    int    `json:"failed"` // failed+lost+expired 归失败侧
+	Running   int    `json:"running"`
+	CreatedBy string `json:"created_by"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+// ListCommandBatches 批次列表(按 parent_id 聚合,时间倒序)。
+// 批量下发共享同 type 与 payload,摘要取组内任一条。
+func (s *Store) ListCommandBatches(ctx context.Context, page, pageSize int) ([]CommandBatchSummary, int, error) {
+	base := `FROM commands WHERE parent_id != ''`
+	var total int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(DISTINCT parent_id) `+base).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT c.parent_id, MIN(c.type),
+		       COALESCE((SELECT json_extract(c2.payload, '$.cmd') FROM commands c2
+		                 WHERE c2.parent_id = c.parent_id AND c2.type = 'exec' LIMIT 1), ''),
+		       COUNT(*),
+		       COALESCE(SUM(c.status = 'success'), 0),
+		       COALESCE(SUM(c.status IN ('failed','lost','expired')), 0),
+		       COALESCE(SUM(c.status IN ('pending','sent','running')), 0),
+		       MIN(c.created_by), MIN(c.created_at)
+		FROM commands c WHERE c.parent_id != ''
+		GROUP BY c.parent_id ORDER BY MIN(c.created_at) DESC LIMIT ? OFFSET ?`,
+		pageSize, (page-1)*pageSize)
+	if err != nil {
+		return nil, 0, err
+	}
+	out := []CommandBatchSummary{}
+	err = scanRows(rows, func(scan func(dest ...any) error) error {
+		var b CommandBatchSummary
+		if err := scan(&b.BatchID, &b.Type, &b.Cmd, &b.Total, &b.Success, &b.Failed, &b.Running, &b.CreatedBy, &b.CreatedAt); err != nil {
+			return err
+		}
+		out = append(out, b)
+		return nil
+	})
+	return out, total, err
+}
+
+// DistinctExecCommands 历史命令回填:exec 命令文本去重,最近优先。
+func (s *Store) DistinctExecCommands(ctx context.Context, limit int) ([]string, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	rows, err := s.DB.QueryContext(ctx, `
+		SELECT json_extract(payload, '$.cmd') AS cmd, MAX(created_at) AS ts
+		FROM commands WHERE type = 'exec' AND json_valid(payload)
+		GROUP BY cmd ORDER BY ts DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := []string{}
+	err = scanRows(rows, func(scan func(dest ...any) error) error {
+		var cmd sql.NullString
+		if err := scan(&cmd, new(int64)); err != nil {
+			return err
+		}
+		if cmd.String != "" {
+			out = append(out, cmd.String)
+		}
+		return nil
+	})
+	return out, err
 }
 
 // MarkCommandSent 已下发。
