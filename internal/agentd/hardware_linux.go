@@ -26,12 +26,9 @@ func kernelRelease() string {
 	if err := syscall.Uname(&uts); err != nil {
 		return ""
 	}
-	return utsField(uts.Release[:])
-}
-
-func utsField(a []int8) string {
-	b := make([]byte, 0, len(a))
-	for _, c := range a {
+	// Release 元素类型随 Go 版本/平台在 int8/uint8 间变化,统一 byte 转换
+	b := make([]byte, 0, len(uts.Release))
+	for _, c := range uts.Release {
 		if c == 0 {
 			break
 		}
